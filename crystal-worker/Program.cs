@@ -253,7 +253,16 @@ internal static class Program
     private static ParameterValues Values(Prompt prompt, Dictionary<string, object> supplied)
     {
         var values = new ParameterValues();
-        if (!supplied.TryGetValue(prompt.name, out var value)) return Empty();
+        if (!supplied.TryGetValue(prompt.name, out var value))
+        {
+            // The Crystal runtime accepts neither a null value for a string parameter ("types not
+            // compatible") nor no value at all ("Missing parameter values" on export). A blank
+            // optional text prompt is therefore sent as "", which a report's formula can test with
+            // {?Prompt} = "" next to NOT HasValue({?Prompt}).
+            if (prompt.optional && prompt.kind == "String" && !prompt.range)
+                return new ParameterValues { new ParameterDiscreteValue { Value = "" } };
+            return Empty();
+        }
         if (prompt.multiple)
         {
             foreach (var item in (IEnumerable)value)
