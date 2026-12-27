@@ -5163,6 +5163,12 @@ button.run-notify { color: var(--app-accent); }
 .check-row p.refused { color: var(--app-error); }
 .check-state { color: var(--app-text-secondary); white-space: nowrap; }
 .check-row.starting > svg, .check-row.unknown > svg { color: var(--app-text-tertiary); }
+.check-ink .rim { fill: none; stroke: var(--app-accent); stroke-width: 1.25; }
+.check-ink .level { transition: transform 1.6s var(--app-ease); }
+.check-ink .front { fill: var(--app-accent); animation: ink-drift 2.2s linear infinite; }
+.check-ink .behind { fill: var(--app-accent); opacity: .35; animation: ink-drift 3.4s linear infinite reverse; }
+@keyframes ink-drift { to { transform: translateX(18px); } }
+@media (prefers-reduced-motion: reduce) { .check-ink .front, .check-ink .behind { animation: none; } .check-ink .level { transition: none; } }
 .check-row.attention > svg, .check-row.attention > .check-state { color: var(--app-warning); }
 .check-row.failed > svg, .check-row.failed > .check-state { color: var(--app-error); }
 .check-row.attention > .check-state, .check-row.failed > .check-state { font-weight: 600; }

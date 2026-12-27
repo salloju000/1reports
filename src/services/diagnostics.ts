@@ -31,7 +31,11 @@ export type Diagnostics = {
 /** One thing that is wrong, and what to do about it. */
 export type Finding = { text: string; fix?: string };
 /** A part of 1Reports as the page shows it, and as "Copy details" writes it. */
-export type Check = { name: string; state: CheckState; facts: string; findings: Finding[] };
+export type Check = {
+  name: string; state: CheckState; facts: string; findings: Finding[];
+  /** Work under way, from 0 to 1. A part that only waits for another has none. */
+  progress?: number;
+};
 
 export const stateNames: Record<CheckState, string> = {
   working: "Working", attention: "Needs attention", failed: "Not working", starting: "Starting", unknown: "Not checked",
@@ -137,6 +141,7 @@ export function describe(found: Diagnostics): Check[] {
     },
     {
       name: "Reports", state: reports.state,
+      progress: reports.state === "starting" ? (reports.starting?.total ? reports.starting.read / reports.starting.total : 0) : undefined,
       facts: reports.starting ? `${number(reports.starting.read)} of ${number(reports.starting.total)} report files read`
         : joined(count(reports.count, "report"), reports.scannedAt && `folders read ${when(reports.scannedAt)}`),
       findings: [

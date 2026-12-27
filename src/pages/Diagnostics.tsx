@@ -115,11 +115,29 @@ export function DiagnosticsPage() {
   );
 }
 
-function CheckRow({ check: { name, state, facts, findings } }: { check: Check }) {
+const wave = "M-18 0q4.5-2.4 9 0t9 0 9 0 9 0 9 0 9 0V20H-18Z";
+/** A small pot that fills with ink as the work gets done. Its surface always shows, so that it is seen to move until the end. */
+function InkLevel({ progress }: { progress: number }) {
+  const height = Math.round((14 - 9 * Math.min(1, Math.max(0, progress))) * 10) / 10;
+  return (
+    <svg className="check-ink" width={18} height={18} viewBox="0 0 18 18" aria-hidden="true">
+      <clipPath id="ink-pot"><circle cx={9} cy={9} r={6} /></clipPath>
+      <g clipPath="url(#ink-pot)">
+        <g className="level" style={{ transform: `translateY(${height}px)` }}>
+          <path className="behind" d={wave} />
+          <path className="front" d={wave} />
+        </g>
+      </g>
+      <circle className="rim" cx={9} cy={9} r={8.25} />
+    </svg>
+  );
+}
+
+function CheckRow({ check: { name, state, facts, findings, progress } }: { check: Check }) {
   const Icon = icons[state];
   return (
     <li className={`check-row ${state}`}>
-      <Icon size={18} aria-hidden="true" />
+      {progress === undefined ? <Icon size={18} aria-hidden="true" /> : <InkLevel progress={progress} />}
       <div><strong>{name}</strong>
         {facts && <small>{facts}</small>}
         {findings.length > 0 && <ul>{findings.map(({ text, fix }) => <li key={text}>{text}{fix && <> <span>{fix}</span></>}</li>)}</ul>}</div>

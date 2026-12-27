@@ -96,6 +96,10 @@ it("shows how far starting up is, and looks again by itself until it is done", a
   render(<App session={session} />);
   expect(await screen.findByText("Starting up")).toBeVisible();
   expect(await part("Reports")).toHaveTextContent("85 of 139 report files read");
+  // Only the part that is really under way moves; the ones waiting for it stay still.
+  expect(document.querySelectorAll(".check-ink")).toHaveLength(1);
+  // 85 of 139 is 61%: the ink stands at that height, between 14 (empty) and 5 (full).
+  expect((await part("Reports")).querySelector(".check-ink .level")).toHaveStyle({ transform: "translateY(8.5px)" });
   expect(await part("Report databases")).toHaveTextContent("Known when the reports have been read");
   found.reports = ready;
   found.logins = logins;
@@ -103,6 +107,7 @@ it("shows how far starting up is, and looks again by itself until it is done", a
   await vi.advanceTimersByTimeAsync(11_000);
   expect(await screen.findByText("Everything is working")).toBeVisible();
   expect(checks).toBe(2);
+  expect(document.querySelector(".check-ink")).toBeNull();
   await vi.advanceTimersByTimeAsync(30_000);
   expect(checks).toBe(2);
 });
