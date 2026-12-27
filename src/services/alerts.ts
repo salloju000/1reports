@@ -31,6 +31,41 @@ export function useAlerts(enabled: boolean) {
   return list;
 }
 
+const seenKey = "1reports-alerts-seen-v1";
+/** Who is looking, as a short code: the record outlives signing out, so it doesn't keep the email itself. */
+const viewerKey = (viewer: string) => {
+  let code = 5381;
+  for (const letter of viewer.trim().toLowerCase()) code = (Math.imul(code, 33) ^ letter.codePointAt(0)!) >>> 0;
+  return code.toString(36);
+};
+function readSeen(): Record<string, number> {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(seenKey) ?? "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch { return {}; }
+}
+
+/**
+ * How many alerts are new since this person last opened the bell in this browser; `open` is whether it is open now.
+ * Seen is not reviewed: the alerts still wait in Security. One that happens again has a later time, so it is new again.
+ */
+export function useUnseenAlerts(list: AlertList | undefined, viewer: string, open: boolean) {
+  const key = viewerKey(viewer);
+  const [seen, setSeen] = useState(readSeen);
+  const seenAt = Number(seen[key]) || 0;
+  const newest = Math.max(0, ...(list?.alerts ?? []).map(alert => Date.parse(alert.lastAt) || 0));
+  useEffect(() => {
+    if (!open || newest <= seenAt) return;
+    const next = { ...readSeen(), [key]: newest };
+    setSeen(next);
+    try { window.localStorage.setItem(seenKey, JSON.stringify(next)); } catch { /* remembered until the page is reloaded */ }
+  }, [open, newest, seenAt, key]);
+  if (!list) return 0;
+  const unseen = list.alerts.filter(alert => Date.parse(alert.lastAt) > seenAt).length;
+  // The list stops at the newest ones: when all of those are new, the total says how many there are.
+  return unseen === list.alerts.length ? list.waiting : unseen;
+}
+
 /** An alert as a headline. */
 export function alertTitle(alert: Pick<HubAlert, "kind" | "subject" | "subjectName">) {
   const name = alert.subjectName || "Someone";

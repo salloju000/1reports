@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import "@testing-library/jest-dom/vitest";
 import { App, type SessionControls } from "../App";
 import type { HubAlert, SecurityReport } from "../services/admin";
-import { alertLink, alertTitle } from "../services/alerts";
+import { alertLink, alertsChanged, alertTitle } from "../services/alerts";
 
 const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
 const alert = (id: number, kind: string, subject: string, subjectName: string, more: Partial<HubAlert> = {}): HubAlert => ({
@@ -55,7 +55,7 @@ beforeEach(() => {
   }));
   window.location.hash = "#/security";
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.location.hash = ""; });
+afterEach(() => { cleanup(); localStorage.clear(); vi.unstubAllGlobals(); window.location.hash = ""; });
 
 it("marks an alert as reviewed, and the bell counts it off at once", async () => {
   render(<App session={session()} />);
@@ -105,6 +105,32 @@ it("lists the waiting alerts behind the bell, each leading to its record; people
   expect(await screen.findByText("You're not in a department yet")).toBeVisible();
   expect(screen.queryByRole("button", { name: /^Alerts/ })).not.toBeInTheDocument();
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/admin/"))).toEqual([]);
+});
+
+it("clears the bell's count once its alerts have been seen, and counts only newer ones after that", async () => {
+  window.location.hash = "#/overview";
+  const count = () => document.querySelector(".alert-count")?.textContent;
+  const first = render(<App session={session()} />);
+  const bell = await screen.findByRole("button", { name: "Alerts, 2 to review" });
+  expect(count()).toBe("2");
+  fireEvent.click(bell);
+  await waitFor(() => expect(count()).toBeUndefined());
+  // Seen is not reviewed: they stay listed, and the count stays away after closing and reloading.
+  expect(within(screen.getByRole("dialog", { name: "Alerts" })).getByText("Asha Patil's account was locked")).toBeVisible();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(count()).toBeUndefined();
+  first.unmount();
+  const second = render(<App session={session()} />);
+  expect(await screen.findByRole("button", { name: "Alerts, 2 to review" })).toBeVisible();
+  expect(count()).toBeUndefined();
+  // An alert that happens again is news; the other one is not.
+  alerts[1] = { ...alerts[1], count: 4, lastAt: at(0) };
+  alertsChanged();
+  await waitFor(() => expect(count()).toBe("1"));
+  second.unmount();
+  // Someone else on this computer has seen none of them.
+  render(<App session={session({ email: "other@plant.example" })} />);
+  await waitFor(() => expect(count()).toBe("2"));
 });
 
 it("says so when there is nothing to look at", async () => {

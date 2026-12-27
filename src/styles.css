@@ -4942,11 +4942,10 @@ button.run-notify { color: var(--app-accent); }
   color: var(--app-error); background: var(--app-error-surface); }
 .connection-indicator:focus-visible { outline: 2px solid var(--app-accent); outline-offset: 1px; }
 
-/* Browsing pages (Overview, Reports, Favorites, Activity): a faint halftone of press-ink dots behind the top
-   of the page, as on a printed sheet. It spans the scroll area under the header and fades out before the lists
-   run long. Report, form and admin pages stay plain. */
-.main-scroll:has(> main > .overview, > main > .catalog, > main > .activity:not(.admin-log)) { isolation: isolate; }
-main:has(> .overview, > .catalog, > .activity:not(.admin-log))::before { content: ""; position: absolute; inset: 0 0 auto 0; z-index: -1;
+/* Every page: a faint halftone of press-ink dots behind the top of the page, as on a printed sheet. It spans
+   the scroll area under the header and fades out before the lists run long. */
+.main-scroll { isolation: isolate; }
+.main-scroll > main::before { content: ""; position: absolute; inset: 0 0 auto 0; z-index: -1;
   height: 480px; pointer-events: none;
   background-image: radial-gradient(rgb(30 74 122 / 24%) 1px, transparent 1.5px); background-size: 18px 18px;
   -webkit-mask-image: linear-gradient(180deg, #000, transparent); mask-image: linear-gradient(180deg, #000, transparent); }

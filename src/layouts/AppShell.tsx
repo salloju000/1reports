@@ -26,7 +26,7 @@ import { ReportSearch } from "../components/ReportSearch";
 import { logoUrl, type Organization } from "../services/organization";
 import { useBlockingOperation } from "../services/operations";
 import { useNewReports } from "../services/schedules";
-import { alertLink, alertTimes, alertTitle, useAlerts } from "../services/alerts";
+import { alertLink, alertTimes, alertTitle, useAlerts, useUnseenAlerts } from "../services/alerts";
 // One entry per destination. Categories are not a destination of their own: they are a filter on Reports,
 // reached from the Overview. Counts live on the page headings, not here.
 type Destination = [string, string, ElementType];
@@ -58,6 +58,7 @@ export function AppShell({
   search,
   density,
   administration = false,
+  viewer = "",
   schedules = false,
   organization,
   accountControls,
@@ -72,6 +73,8 @@ export function AppShell({
   density: Preferences["density"];
   /** The administration roles also see the Administration section, and the alerts behind the bell. */
   administration?: boolean;
+  /** The signed-in person's email: the bell remembers which alerts they have seen. */
+  viewer?: string;
   /** Someone signed in, who can have reports made on a schedule. */
   schedules?: boolean;
   /** The organisation's name and logo, shown at the start of the header when an administrator has set them. */
@@ -106,6 +109,7 @@ export function AppShell({
   const user = metadata.user,
     notifications = metadata.notifications;
   const alerts = useAlerts(administration);
+  const unseen = useUnseenAlerts(alerts, viewer, menu === "alerts");
   const newReports = useNewReports(schedules);
   const menuTrigger = useRef<HTMLElement | null>(null);
   // While a report is generating, links that would leave it are paused (not hidden): they say why, and
@@ -386,7 +390,7 @@ export function AppShell({
                 aria-label={alerts.waiting ? `Alerts, ${alerts.waiting} to review` : "Alerts, none to review"}
                 onClick={() => setMenu(menu === "alerts" ? null : "alerts")}>
                 <Bell size={19} aria-hidden="true" />
-                {alerts.waiting > 0 && <span className="alert-count" aria-hidden="true">{alerts.waiting > 9 ? "9+" : alerts.waiting}</span>}
+                {unseen > 0 && <span className="alert-count" aria-hidden="true">{unseen > 9 ? "9+" : unseen}</span>}
               </button>
               {menu === "alerts" && (
                 <div className="popover alerts-popover" role="dialog" aria-label="Alerts">

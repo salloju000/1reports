@@ -285,6 +285,7 @@ export function App({
           search={route.params.get("search") ?? ""}
           density={preferences.density}
           administration={rights.view}
+          viewer={session?.email}
           schedules={!!session}
           organization={session?.organization}
           accountControls={session && (
