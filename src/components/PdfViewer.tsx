@@ -2,12 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Maximize2, Minus, Plus } from "lucide-react";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 
+/**
+ * The viewer's own code couldn't be fetched. A tab left open across an update asks for a file that no longer
+ * exists, and a browser may not fetch a failed module again: only loading the page again helps.
+ */
+class ViewerUnavailable extends Error {}
+
 /** pdf.js is loaded the first time a report is shown, not with the rest of the app. */
 async function loadPdfJs() {
   const [pdfjs, worker] = await Promise.all([
     import("pdfjs-dist"),
     import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
-  ]);
+  ]).catch(() => { throw new ViewerUnavailable(); });
   pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
   return pdfjs;
 }
@@ -23,7 +29,8 @@ const zoomSteps = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 export function PdfViewer({ url, title }: { url: string; title: string }) {
   const [document, setDocument] = useState<PDFDocumentProxy>();
   const [sizes, setSizes] = useState<Size[]>([]);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<"" | "viewer" | "pages">("");
+  const [attempt, setAttempt] = useState(0);
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [current, setCurrent] = useState(1);
@@ -34,7 +41,7 @@ export function PdfViewer({ url, title }: { url: string; title: string }) {
     let cancelled = false;
     let loaded: PDFDocumentProxy | undefined;
     setDocument(undefined);
-    setFailed(false);
+    setFailed("");
     void loadPdfJs().then(pdfjs => pdfjs.getDocument({ url }).promise).then(async pdf => {
       loaded = pdf;
       // Every page's size up front, so the scroll height is right before any page is drawn.
@@ -45,9 +52,9 @@ export function PdfViewer({ url, title }: { url: string; title: string }) {
       if (cancelled) return;
       setSizes(all);
       setDocument(pdf);
-    }).catch(() => { if (!cancelled) setFailed(true); });
+    }).catch((error: unknown) => { if (!cancelled) setFailed(error instanceof ViewerUnavailable ? "viewer" : "pages"); });
     return () => { cancelled = true; void loaded?.destroy(); };
-  }, [url]);
+  }, [url, attempt]);
 
   useEffect(() => {
     const element = scroller.current;
@@ -110,8 +117,18 @@ export function PdfViewer({ url, title }: { url: string; title: string }) {
           disabled={!document} onClick={() => setZoom("fit")}><Maximize2 size={14} /> Fit</button>
       </div>
     </div>
-    <div className="pdfv-canvas" ref={scroller} tabIndex={0} aria-label={`${title}, ${sizes.length || ""} pages`}>
-      {failed ? <p className="pdfv-message">The pages couldn't be shown here. Use PDF to download the report instead.</p>
+    {/* Focusable so the arrow keys scroll the pages. Its focus ring is for someone who reached it with Tab: a click
+        or tap also focuses it, and then the browser may still draw the ring (it guesses from the last key pressed),
+        which looks like a stray border. So the ring is left off when the pointer put focus here. */}
+    <div className="pdfv-canvas" ref={scroller} tabIndex={0} aria-label={`${title}, ${sizes.length || ""} pages`}
+      onPointerDown={event => { event.currentTarget.dataset.pointer = ""; }}
+      onBlur={event => { delete event.currentTarget.dataset.pointer; }}>
+      {failed ? <div className="pdfv-message" role="alert">
+            <p>{failed === "viewer" ? "The viewer couldn't be loaded. 1Reports may have been updated: reload the page, and the report runs again."
+              : "The pages couldn't be shown here. Try again, or use PDF to download the report instead."}</p>
+            <button type="button" className="button" onClick={() => failed === "viewer" ? window.location.reload()
+              : setAttempt(value => value + 1)}>{failed === "viewer" ? "Reload page" : "Try again"}</button>
+          </div>
         : !document ? <div className="pdfv-opening" role="status">
             <div className="pdfv-loading" aria-hidden="true"><span /></div>
             <p>Opening the pages…</p>
@@ -155,4 +172,18 @@ function PdfPage({ document, number, scale, root }: {
     return () => { cancelled = true; task?.cancel(); };
   }, [document, number, scale, near, ratio]);
   return <canvas ref={canvas} className="pdfv-sheet" aria-label={`Page ${number}`} role="img" />;
+}
+
+/** Prints the PDF through a hidden frame, so printing never depends on how the page is shown. */
+export function printPdf(url: string) {
+  const frame = document.createElement("iframe");
+  frame.className = "rv-print-frame";
+  frame.setAttribute("aria-hidden", "true");
+  frame.src = url;
+  frame.onload = () => {
+    try { frame.contentWindow?.focus(); frame.contentWindow?.print(); }
+    catch { window.open(url, "_blank", "noopener"); }
+    window.setTimeout(() => frame.remove(), 60000);
+  };
+  document.body.append(frame);
 }

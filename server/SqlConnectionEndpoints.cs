@@ -6,7 +6,7 @@ internal static class SqlConnectionEndpoints
     internal static void MapSqlConnectionCheck(this WebApplication app)
     {
         app.MapPost("/api/sql/check", CheckAsync)
-            .RequireAuthorization(policy => policy.RequireRole("Administrator"))
+            .RequireAuthorization(AdminAccess.Administer)
             .RequireRateLimiting("sql-check");
     }
 

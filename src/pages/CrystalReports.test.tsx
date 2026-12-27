@@ -2,9 +2,14 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, it, vi } from "vitest";
+import { simulateRefresh } from "../services/lastRun";
 import { CrystalReports } from "./CrystalReports";
+import { HubProvider } from "../services/HubContext";
+import { repository } from "../services/emptyRepository";
+import { preferencesPersistence } from "../services/storage";
 
 afterEach(() => {
+  simulateRefresh(false);
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -104,9 +109,47 @@ it("brings the last run back after a page refresh, without asking for the parame
   await waitFor(() => expect(runs).toHaveLength(1));
   first.unmount();
 
+  // Opened again without a refresh: the values are filled in, but nothing runs until View.
+  const again = render(<CrystalReports reportId="label" returnLabel="Back" onClose={() => {}} onActivity={() => {}} />);
+  expect(within(await screen.findByRole("dialog")).getByLabelText("Barcode")).toHaveValue("110000007972");
+  expect(runs).toHaveLength(1);
+  again.unmount();
+
   // The refreshed page: no popup, the report runs again with the same values, which stay editable.
+  simulateRefresh();
   render(<CrystalReports reportId="label" returnLabel="Back" onClose={() => {}} onActivity={() => {}} />);
   await waitFor(() => expect(runs).toEqual([{ barcode: "110000007972" }, { barcode: "110000007972" }]));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(within(screen.getByRole("complementary", { name: "Parameters" })).getByLabelText("Barcode")).toHaveValue("110000007972");
+});
+
+it("explains a restricted account instead of offering to run the report", async () => {
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    requests.push(url);
+    if (url.endsWith("/csrf")) return Response.json({ token: "token" });
+    if (url.endsWith("/view")) return new Response(null, { status: 204 });
+    return Response.json({ id: "label", name: "Inventory label", version: "v1", prompts: [] });
+  }));
+  render(<HubProvider repository={repository} persistence={preferencesPersistence}
+    audience={{ administrator: false, department: "Printing", restricted: true }}>
+    <CrystalReports reportId="label" returnLabel="Back" onClose={() => {}} onActivity={() => {}} />
+  </HubProvider>);
+  expect(await screen.findByRole("heading", { name: "You can't run reports just now" })).toBeVisible();
+  expect(screen.queryByText("Ready to run")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /View/ })).not.toBeInTheDocument();
+  expect(requests.some(url => url.endsWith("/render"))).toBe(false);
+});
+
+it("says so when the account was restricted after the report was opened", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/csrf")) return Response.json({ token: "token" });
+    if (url.endsWith("/view")) return new Response(null, { status: 204 });
+    if (url.endsWith("/render")) return Response.json({ code: "account-restricted" }, { status: 403 });
+    return Response.json({ id: "label", name: "Inventory label", version: "v1",
+      prompts: [{ name: "barcode", label: "Barcode", kind: "String", optional: true, multiple: false, range: false, choices: [] }] });
+  }));
+  render(<CrystalReports reportId="label" returnLabel="Back" onClose={() => {}} onActivity={() => {}} />);
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "View" }));
+  expect(await screen.findByText(/An administrator has stopped your account running reports/)).toBeVisible();
 });

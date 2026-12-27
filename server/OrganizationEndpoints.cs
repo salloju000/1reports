@@ -22,7 +22,7 @@ internal static class OrganizationEndpoints
         app.MapGet("/api/organization/logo", LogoAsync);
 
         var admin = app.MapGroup("/api/admin/organization")
-            .RequireAuthorization(policy => policy.RequireRole("Administrator").RequireClaim(ClaimTypes.NameIdentifier));
+            .RequireAuthorization(AdminAccess.Administer);
         admin.MapPut("/", SaveNameAsync);
         admin.MapPut("/logo", SaveLogoAsync)
             .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(HubOrganization.MaxLogoBytes + 64 * 1024));
@@ -105,6 +105,8 @@ internal static class OrganizationEndpoints
         return row;
     }
 
+    private static AuditTarget Target(HubOrganization row) => new("organization", null, row.Name ?? "Organization");
+
     private static void Touch(HubOrganization row, HttpContext context)
     {
         row.UpdatedAt = DateTimeOffset.UtcNow;
@@ -119,8 +121,10 @@ internal static class OrganizationEndpoints
         if (errors.Count > 0) return Results.ValidationProblem(errors);
         var row = await RowAsync(db, cancellation);
         var name = request.Name?.Trim();
+        var changes = HubAudit.Changes(("Name", row.Name, name));
         row.Name = string.IsNullOrEmpty(name) ? null : name;
         Touch(row, context);
+        if (changes is not null) await db.AuditAsync(context, AuditKind.OrganizationUpdated, Target(row), changes);
         await db.SaveChangesAsync(cancellation);
         return Results.Ok(View(row));
     }
@@ -145,6 +149,7 @@ internal static class OrganizationEndpoints
         row.Logo = content;
         row.LogoContentType = type;
         Touch(row, context);
+        await db.AuditAsync(context, AuditKind.OrganizationUpdated, Target(row), "New logo");
         await db.SaveChangesAsync(cancellation);
         return Results.Ok(View(row));
     }
@@ -157,6 +162,7 @@ internal static class OrganizationEndpoints
         row.Logo = null;
         row.LogoContentType = null;
         Touch(row, context);
+        await db.AuditAsync(context, AuditKind.OrganizationUpdated, Target(row), "Logo removed");
         await db.SaveChangesAsync(cancellation);
         return Results.Ok(View(row));
     }

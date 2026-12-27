@@ -471,3 +471,412 @@ END;
 COMMIT;
 GO
 
+BEGIN TRANSACTION;
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261220163851_ReportTitles'
+)
+BEGIN
+    CREATE TABLE [ReportTitles] (
+        [ReportId] nvarchar(64) NOT NULL,
+        [Title] nvarchar(120) NOT NULL,
+        [UpdatedAt] datetimeoffset NOT NULL,
+        [UpdatedBy] nvarchar(450) NULL,
+        CONSTRAINT [PK_ReportTitles] PRIMARY KEY ([ReportId])
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261220163851_ReportTitles'
+)
+BEGIN
+    INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])
+    VALUES (N'20261220163851_ReportTitles', N'10.0.14');
+END;
+
+COMMIT;
+GO
+
+BEGIN TRANSACTION;
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    ALTER TABLE [UserProfiles] ADD [CreatedAt] datetimeoffset NULL;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE TABLE [AuditEvents] (
+        [Id] bigint NOT NULL IDENTITY,
+        [At] datetimeoffset NOT NULL,
+        [Kind] nvarchar(40) NOT NULL,
+        [ActorId] nvarchar(450) NULL,
+        [ActorName] nvarchar(256) NULL,
+        [TargetType] nvarchar(20) NULL,
+        [TargetId] nvarchar(450) NULL,
+        [TargetName] nvarchar(256) NULL,
+        [Detail] nvarchar(1000) NULL,
+        [IpAddress] nvarchar(45) NULL,
+        [SessionId] uniqueidentifier NULL,
+        CONSTRAINT [PK_AuditEvents] PRIMARY KEY ([Id])
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE TABLE [UserSessions] (
+        [Id] uniqueidentifier NOT NULL,
+        [UserId] nvarchar(450) NOT NULL,
+        [CreatedAt] datetimeoffset NOT NULL,
+        [LastSeenAt] datetimeoffset NOT NULL,
+        [LastActiveAt] datetimeoffset NOT NULL,
+        [ExpiresAt] datetimeoffset NOT NULL,
+        [EndedAt] datetimeoffset NULL,
+        [EndReason] nvarchar(20) NULL,
+        [EndedBy] nvarchar(450) NULL,
+        [IpAddress] nvarchar(45) NULL,
+        [Browser] nvarchar(40) NULL,
+        [Platform] nvarchar(40) NULL,
+        [Device] nvarchar(20) NULL,
+        CONSTRAINT [PK_UserSessions] PRIMARY KEY ([Id]),
+        CONSTRAINT [FK_UserSessions_AspNetUsers_UserId] FOREIGN KEY ([UserId]) REFERENCES [AspNetUsers] ([Id]) ON DELETE CASCADE
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE INDEX [IX_AuditEvents_ActorId_At] ON [AuditEvents] ([ActorId], [At]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE INDEX [IX_AuditEvents_At] ON [AuditEvents] ([At]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE INDEX [IX_AuditEvents_Kind_At] ON [AuditEvents] ([Kind], [At]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE INDEX [IX_AuditEvents_TargetId_At] ON [AuditEvents] ([TargetId], [At]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE INDEX [IX_UserSessions_ExpiresAt] ON [UserSessions] ([ExpiresAt]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    CREATE INDEX [IX_UserSessions_UserId_CreatedAt] ON [UserSessions] ([UserId], [CreatedAt]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226092213_AdminSessions'
+)
+BEGIN
+    INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])
+    VALUES (N'20261226092213_AdminSessions', N'10.0.14');
+END;
+
+COMMIT;
+GO
+
+BEGIN TRANSACTION;
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    ALTER TABLE [UserProfiles] ADD [Restricted] bit NOT NULL DEFAULT CAST(0 AS bit);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    ALTER TABLE [UserProfiles] ADD [RestrictedReason] nvarchar(200) NULL;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    ALTER TABLE [UserProfiles] ADD [SuspendedReason] nvarchar(200) NULL;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    ALTER TABLE [UserProfiles] ADD [SuspendedUntil] datetimeoffset NULL;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    CREATE TABLE [AdminAlerts] (
+        [Id] bigint NOT NULL IDENTITY,
+        [Kind] nvarchar(40) NOT NULL,
+        [Subject] nvarchar(100) NOT NULL,
+        [SubjectName] nvarchar(256) NULL,
+        [Detail] nvarchar(300) NULL,
+        [FirstAt] datetimeoffset NOT NULL,
+        [LastAt] datetimeoffset NOT NULL,
+        [Count] int NOT NULL,
+        [ReviewedAt] datetimeoffset NULL,
+        [ReviewedBy] nvarchar(450) NULL,
+        [ReviewedByName] nvarchar(256) NULL,
+        CONSTRAINT [PK_AdminAlerts] PRIMARY KEY ([Id])
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    IF EXISTS (SELECT * FROM [sys].[identity_columns] WHERE [name] IN (N'Id', N'ConcurrencyStamp', N'Name', N'NormalizedName') AND [object_id] = OBJECT_ID(N'[AspNetRoles]'))
+        SET IDENTITY_INSERT [AspNetRoles] ON;
+    EXEC(N'INSERT INTO [AspNetRoles] ([Id], [ConcurrencyStamp], [Name], [NormalizedName])
+    VALUES (N''7b6f1c52-0000-4000-8000-000000000001'', N''7b6f1c52-0000-4000-8000-000000000001'', N''User manager'', N''USER MANAGER''),
+    (N''7b6f1c52-0000-4000-8000-000000000002'', N''7b6f1c52-0000-4000-8000-000000000002'', N''Auditor'', N''AUDITOR'')');
+    IF EXISTS (SELECT * FROM [sys].[identity_columns] WHERE [name] IN (N'Id', N'ConcurrencyStamp', N'Name', N'NormalizedName') AND [object_id] = OBJECT_ID(N'[AspNetRoles]'))
+        SET IDENTITY_INSERT [AspNetRoles] OFF;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    CREATE INDEX [IX_AdminAlerts_Kind_Subject] ON [AdminAlerts] ([Kind], [Subject]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    CREATE INDEX [IX_AdminAlerts_ReviewedAt_LastAt] ON [AdminAlerts] ([ReviewedAt], [LastAt]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226095402_AdminSecurity'
+)
+BEGIN
+    INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])
+    VALUES (N'20261226095402_AdminSecurity', N'10.0.14');
+END;
+
+COMMIT;
+GO
+
+BEGIN TRANSACTION;
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226142931_SavedParameterSets'
+)
+BEGIN
+    ALTER TABLE [ReportEvents] ADD [Milliseconds] int NULL;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226142931_SavedParameterSets'
+)
+BEGIN
+    ALTER TABLE [ReportEvents] ADD [Reason] nvarchar(40) NULL;
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226142931_SavedParameterSets'
+)
+BEGIN
+    CREATE TABLE [SavedSets] (
+        [Id] uniqueidentifier NOT NULL,
+        [UserId] nvarchar(450) NOT NULL,
+        [ReportId] nvarchar(64) NOT NULL,
+        [Name] nvarchar(60) NOT NULL,
+        [Values] nvarchar(max) NOT NULL,
+        [Shared] bit NOT NULL,
+        [UpdatedAt] datetimeoffset NOT NULL,
+        CONSTRAINT [PK_SavedSets] PRIMARY KEY ([Id]),
+        CONSTRAINT [FK_SavedSets_AspNetUsers_UserId] FOREIGN KEY ([UserId]) REFERENCES [AspNetUsers] ([Id]) ON DELETE CASCADE
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226142931_SavedParameterSets'
+)
+BEGIN
+    CREATE INDEX [IX_SavedSets_ReportId] ON [SavedSets] ([ReportId]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226142931_SavedParameterSets'
+)
+BEGIN
+    CREATE UNIQUE INDEX [IX_SavedSets_UserId_ReportId_Name] ON [SavedSets] ([UserId], [ReportId], [Name]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226142931_SavedParameterSets'
+)
+BEGIN
+    INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])
+    VALUES (N'20261226142931_SavedParameterSets', N'10.0.14');
+END;
+
+COMMIT;
+GO
+
+BEGIN TRANSACTION;
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE TABLE [Schedules] (
+        [Id] uniqueidentifier NOT NULL,
+        [UserId] nvarchar(450) NOT NULL,
+        [ReportId] nvarchar(64) NOT NULL,
+        [Values] nvarchar(max) NOT NULL,
+        [Frequency] nvarchar(10) NOT NULL,
+        [Day] int NOT NULL,
+        [Minutes] int NOT NULL,
+        [TimeZone] nvarchar(64) NOT NULL,
+        [NextRunAt] datetimeoffset NOT NULL,
+        [CreatedAt] datetimeoffset NOT NULL,
+        CONSTRAINT [PK_Schedules] PRIMARY KEY ([Id]),
+        CONSTRAINT [FK_Schedules_AspNetUsers_UserId] FOREIGN KEY ([UserId]) REFERENCES [AspNetUsers] ([Id]) ON DELETE CASCADE
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE TABLE [ScheduledRuns] (
+        [Id] uniqueidentifier NOT NULL,
+        [ScheduleId] uniqueidentifier NOT NULL,
+        [DueAt] datetimeoffset NOT NULL,
+        [NotBefore] datetimeoffset NOT NULL,
+        [Status] nvarchar(10) NOT NULL,
+        [Attempts] int NOT NULL,
+        [StartedAt] datetimeoffset NULL,
+        [FinishedAt] datetimeoffset NULL,
+        [Reason] nvarchar(40) NULL,
+        [Values] nvarchar(max) NULL,
+        [OpenedAt] datetimeoffset NULL,
+        CONSTRAINT [PK_ScheduledRuns] PRIMARY KEY ([Id]),
+        CONSTRAINT [FK_ScheduledRuns_Schedules_ScheduleId] FOREIGN KEY ([ScheduleId]) REFERENCES [Schedules] ([Id]) ON DELETE CASCADE
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE TABLE [ScheduledFiles] (
+        [RunId] uniqueidentifier NOT NULL,
+        [Content] varbinary(max) NOT NULL,
+        CONSTRAINT [PK_ScheduledFiles] PRIMARY KEY ([RunId]),
+        CONSTRAINT [FK_ScheduledFiles_ScheduledRuns_RunId] FOREIGN KEY ([RunId]) REFERENCES [ScheduledRuns] ([Id]) ON DELETE CASCADE
+    );
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE INDEX [IX_ScheduledRuns_DueAt] ON [ScheduledRuns] ([DueAt]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE INDEX [IX_ScheduledRuns_ScheduleId_DueAt] ON [ScheduledRuns] ([ScheduleId], [DueAt]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE INDEX [IX_ScheduledRuns_Status_NotBefore] ON [ScheduledRuns] ([Status], [NotBefore]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE INDEX [IX_Schedules_NextRunAt] ON [Schedules] ([NextRunAt]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    CREATE INDEX [IX_Schedules_UserId] ON [Schedules] ([UserId]);
+END;
+
+IF NOT EXISTS (
+    SELECT * FROM [__EFMigrationsHistory]
+    WHERE [MigrationId] = N'20261226150104_ScheduledReports'
+)
+BEGIN
+    INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])
+    VALUES (N'20261226150104_ScheduledReports', N'10.0.14');
+END;
+
+COMMIT;
+GO
+

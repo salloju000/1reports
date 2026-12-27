@@ -70,7 +70,7 @@ export function SqlConnection({ onUnauthorized }: { onUnauthorized?: () => void 
       const result = await response.json().catch(() => undefined);
       if (!response.ok) {
         if (response.status === 401) onUnauthorized?.();
-        throw new ApiError(response.status);
+        throw ApiError.from(response);
       }
       if (
         typeof result?.host !== "string" || !Number.isInteger(result.port) ||

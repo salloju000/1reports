@@ -134,6 +134,30 @@ export function UsersSkeleton() {
   );
 }
 
+export function SessionsSkeleton() {
+  return <LoadingRegion label="Loading sessions…"><div className="skeleton-surface"><PeopleTableSkeleton /></div></LoadingRegion>;
+}
+
+/** Dashboard: the figures, then two charts and two lists. */
+export function DashboardSkeleton() {
+  return (
+    <LoadingRegion label="Loading dashboard…">
+      <div className="figures">{range(6).map(index => (
+        <div key={index}><Skeleton width={90} height={10} /><Skeleton width={44} height={26} /><Skeleton width={110} height={10} /></div>
+      ))}</div>
+      {[0, 1].map(row => (
+        <div className="dashboard-pair" key={row}>{[0, 1].map(index => (
+          <div className="board" key={index}><div className="board-loading"><Skeleton width={120} height={12} /><Skeleton width="100%" height={180} radius={8} /></div></div>
+        ))}</div>
+      ))}
+    </LoadingRegion>
+  );
+}
+
+export function SecuritySkeleton() {
+  return <LoadingRegion label="Loading security…"><div className="skeleton-surface"><PeopleTableSkeleton rows={4} avatar={false} /></div></LoadingRegion>;
+}
+
 export function DepartmentsSkeleton() {
   return (
     <LoadingRegion label="Loading departments…">
@@ -214,9 +238,10 @@ export function ActivitySkeleton() {
       <div className="skeleton-rows">
         {range(6).map(index => (
           <div className="skeleton-row" key={index}>
-            <Skeleton width={32} height={32} radius={8} />
-            <div><Skeleton width={widths[(index + 6) % widths.length]} height={13} /><Skeleton width={180} height={10} /></div>
-            <Skeleton width={70} height={10} />
+            <Skeleton width={56} height={11} />
+            <Skeleton width={28} height={28} radius={6} />
+            <div><Skeleton width={widths[(index + 6) % widths.length]} height={13} /><Skeleton width={90} height={10} /></div>
+            <Skeleton width={96} height={11} />
           </div>
         ))}
       </div>

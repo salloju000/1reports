@@ -12,8 +12,8 @@ internal static class ReportAssignmentEndpoints
     internal static void MapReportAssignments(this WebApplication app)
     {
         var admin = app.MapGroup("/api/admin")
-            .RequireAuthorization(policy => policy.RequireRole("Administrator").RequireClaim(ClaimTypes.NameIdentifier));
-        admin.MapGet("/report-assignments", ListAsync);
+            .RequireAuthorization(AdminAccess.Administer);
+        app.MapGet("/api/admin/report-assignments", ListAsync).RequireAuthorization(AdminAccess.View);
         admin.MapPut("/departments/{id:guid}/reports/{reportId}", AssignAsync);
         admin.MapDelete("/departments/{id:guid}/reports/{reportId}", UnassignAsync);
         admin.MapPost("/report-assignments/move", MoveAsync);
@@ -51,14 +51,16 @@ internal static class ReportAssignmentEndpoints
         if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
         if (!catalog.Ready) return Unavailable();
         if (await Missing(id, reportId, catalog, db, cancellation) is { } missing) return missing;
-        await AddAsync(db, id, reportId, context, cancellation);
+        if (await AddAsync(db, id, reportId, context, cancellation))
+            await db.AuditAsync(context, AuditKind.ReportAssigned, Report(catalog, reportId),
+                $"To {await DepartmentAsync(db, id, cancellation)}");
         await db.SaveChangesAsync(cancellation);
         return Results.NoContent();
     }
 
     /// <summary>Takes a report out of one department's collection. The library and other departments are unaffected.</summary>
     private static async Task<IResult> UnassignAsync(Guid id, string reportId, HttpContext context, IAntiforgery antiforgery,
-        HubIdentityDb db, CancellationToken cancellation)
+        ICrystalReportCatalog catalog, HubIdentityDb db, CancellationToken cancellation)
     {
         if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
         var row = await db.DepartmentReports.FirstOrDefaultAsync(
@@ -66,6 +68,8 @@ internal static class ReportAssignmentEndpoints
         if (row is not null)
         {
             db.DepartmentReports.Remove(row);
+            await db.AuditAsync(context, AuditKind.ReportUnassigned, Report(catalog, reportId),
+                $"From {await DepartmentAsync(db, id, cancellation)}");
             await db.SaveChangesAsync(cancellation);
         }
         return Results.NoContent();
@@ -85,19 +89,31 @@ internal static class ReportAssignmentEndpoints
         var source = await db.DepartmentReports.FirstOrDefaultAsync(
             item => item.DepartmentId == from && item.ReportId == request.ReportId, cancellation);
         if (source is not null) db.DepartmentReports.Remove(source);
-        await AddAsync(db, to, request.ReportId, context, cancellation);
+        var added = await AddAsync(db, to, request.ReportId, context, cancellation);
+        if (added || source is not null)
+            await db.AuditAsync(context, AuditKind.ReportMoved, Report(catalog, request.ReportId),
+                $"{await DepartmentAsync(db, from, cancellation)} → {await DepartmentAsync(db, to, cancellation)}");
         await db.SaveChangesAsync(cancellation);
         await transaction.CommitAsync(cancellation);
         return Results.NoContent();
     }
 
-    private static async Task AddAsync(HubIdentityDb db, Guid department, string reportId, HttpContext context,
+    private static AuditTarget Report(ICrystalReportCatalog catalog, string id) =>
+        HubAudit.Report(id, catalog.Entries.FirstOrDefault(entry => entry.Id == id)?.Name ?? "A report no longer published");
+
+    private static async Task<string> DepartmentAsync(HubIdentityDb db, Guid id, CancellationToken cancellation) =>
+        await db.Departments.Where(row => row.Id == id).Select(row => row.Name).FirstOrDefaultAsync(cancellation)
+            ?? "a removed department";
+
+    /// <summary>True when the report was added; false when the department already had it.</summary>
+    private static async Task<bool> AddAsync(HubIdentityDb db, Guid department, string reportId, HttpContext context,
         CancellationToken cancellation)
     {
         if (await db.DepartmentReports.AnyAsync(item => item.DepartmentId == department && item.ReportId == reportId, cancellation))
-            return;
+            return false;
         db.DepartmentReports.Add(new HubDepartmentReport(department, reportId, DateTimeOffset.UtcNow,
             context.User.FindFirstValue(ClaimTypes.NameIdentifier)!));
+        return true;
     }
 
     private static async Task<IResult?> Missing(Guid department, string reportId, ICrystalReportCatalog catalog,

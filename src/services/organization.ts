@@ -35,6 +35,6 @@ export const organization = {
     const problem = await response.json().catch(() => null);
     if (response.status === 400 && problem?.errors?.logo) throw new FormError({ logo: [problem.errors.logo].flat().join(" ") });
     if (response.status === 413) throw new FormError({ logo: "Use an image of 512 KB or less." });
-    throw new ApiError(response.status);
+    throw ApiError.from(response);
   },
 };

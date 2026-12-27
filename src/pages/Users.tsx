@@ -1,23 +1,41 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { Check, Copy, Link2, Pencil, UserPlus, X } from "lucide-react";
-import { Field, Modal } from "../components/Dialog";
-import { Empty, ErrorState, PageHeader } from "../components/Workspace";
+import { Check, Copy, Link2, MonitorSmartphone, Pencil, ShieldBan, UserPlus, X } from "lucide-react";
+import { ConfirmDialog, Field, Modal } from "../components/Dialog";
+import { Empty, ErrorState, PageHeader, StaleNotice } from "../components/Workspace";
 import { UsersSkeleton } from "../components/Skeleton";
 import { navigate, useAsync } from "../hooks/useHub";
+import { useRights } from "../services/HubContext";
+import { dateAndTime, shortTime } from "../services/admin";
+import { roleName, roles, type RoleKey } from "../services/roles";
+import { AccountControls } from "./AccountControls";
 import {
   FormError, invitationLink, initials, people, suggestUserName,
   type Department, type Person, type PersonInput,
 } from "../services/people";
 
-type Status = "" | "active" | "inactive" | "pending";
+/** What the list can be narrowed to, and who is in each. */
+const statuses: Record<string, { label: string; has: (person: Person) => boolean }> = {
+  active: { label: "Active", has: person => person.active && !person.suspendedUntil },
+  inactive: { label: "Inactive", has: person => !person.active },
+  pending: { label: "Invitation pending", has: person => person.invitationPending },
+  suspended: { label: "Suspended", has: person => !!person.suspendedUntil },
+  restricted: { label: "Restricted", has: person => person.restricted },
+  locked: { label: "Locked", has: person => person.locked },
+  // The dashboard's active and inactive users.
+  used: { label: "Used in the last 30 days", has: person => person.active && usedLately(person) },
+  unused: { label: "Not used for 30 days", has: person => person.active && !usedLately(person) },
+};
+const usedLately = (person: Person) => !!person.lastUsedAt && Date.now() - Date.parse(person.lastUsedAt) < 30 * 86_400_000;
 const noDepartment = "none";
 
 /**
  * Users: accounts, their role and their department. Departments are the index on the left; the list on the
  * right is the selected department, or everyone grouped by department. The shell's search box filters it by
- * name, username or email. Departments themselves are managed on the Departments page.
+ * name, username or email. Departments themselves are managed on the Departments page. People who may only look, and
+ * accounts only an administrator may change, are shown without the actions.
  */
 export function UsersPage({ params, currentEmail }: { params: URLSearchParams; currentEmail: string }) {
+  const rights = useRights();
   const [revision, setRevision] = useState(0);
   const data = useAsync(() => Promise.all([people.list(), people.departments()])
     .then(([users, departments]) => ({ users, departments })), [revision], true);
@@ -25,10 +43,13 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
   const [notice, setNotice] = useState("");
   const [rowError, setRowError] = useState("");
   const [pending, setPending] = useState<string>();
+  const [deactivating, setDeactivating] = useState<Person>();
+  const [controlling, setControlling] = useState<Person>();
   const refresh = () => setRevision(value => value + 1);
 
   const department = params.get("department") ?? "";
-  const status = (["active", "inactive", "pending"].includes(params.get("status") ?? "") ? params.get("status") : "") as Status;
+  const status = Object.hasOwn(statuses, params.get("status") ?? "") ? params.get("status")! : "";
+  const role = roles.some(({ key }) => key === params.get("role")) ? params.get("role")! : "";
   const search = (params.get("search") ?? "").trim().toLowerCase();
   const setFilter = (name: string, value: string) => {
     const next = new URLSearchParams(params);
@@ -43,7 +64,7 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
   const visible = users.filter(user =>
     (!department || (department === noDepartment
       ? !user.departmentId || !departmentName.has(user.departmentId) : user.departmentId === department)) &&
-    (!status || (status === "pending" ? user.invitationPending : status === "active" ? user.active : !user.active)) &&
+    (!status || statuses[status].has(user)) && (!role || user.role === role) &&
     (!search || [user.fullName, user.userName, user.email].some(text => text.toLowerCase().includes(search))));
 
   // Everyone at once is shown department by department; a single department is one plain list.
@@ -52,12 +73,12 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
       { id: noDepartment, name: "No department", rows: visible.filter(user => !user.departmentId || !departmentName.has(user.departmentId)) }]
       .filter(group => group.rows.length > 0);
 
-  async function toggleActive(person: Person) {
+  async function activate(person: Person) {
     setRowError("");
     setPending(person.id);
     try {
-      await people.setActive(person.id, !person.active);
-      setNotice(`${person.fullName || person.email} is now ${person.active ? "inactive" : "active"}.`);
+      await people.setActive(person.id, true);
+      setNotice(`${person.fullName || person.email} is now active.`);
       refresh();
     } catch (failure) {
       setRowError(failure instanceof FormError ? failure.message : "Unable to change the account status. Try again.");
@@ -66,17 +87,19 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
     }
   }
 
-  if (data.error && !data.data) return <><PageHeader title="Users" /><ErrorState text={data.error} retry={data.retry} /></>;
+  if (data.error && !data.data) return <><PageHeader title="Users" /><ErrorState text={data.error} retry={data.retry} retryAt={data.retryAt} retrying={data.loading} /></>;
   if (!data.data) return <div className="people"><PageHeader title="Users" /><UsersSkeleton /></div>;
 
+  const filtered = !!(search || status || role);
   const selected = department === noDepartment ? "No department" : departmentName.get(department);
   return (
     <div className="people">
-      <PageHeader title="Users" count={visible.length} actions={
+      <PageHeader title="Users" count={visible.length} actions={rights.people &&
         <button className="button primary" onClick={() => setEditing("new")}>
           <UserPlus size={15} aria-hidden="true" /> Add user
         </button>
       } />
+      {data.error && <StaleNotice what="user list" retry={data.retry} retrying={data.loading} />}
       {notice && <p className="people-notice" role="status"><Check size={15} aria-hidden="true" />{notice}
         <button className="icon-button" aria-label="Dismiss message" onClick={() => setNotice("")}><X size={14} /></button></p>}
       {rowError && <p className="error-banner" role="alert">{rowError}</p>}
@@ -102,20 +125,27 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
             <div className="filters">
               {department && <h2 className="people-list-title">{selected ?? "Department"}</h2>}
             </div>
-            <label className="pill-select">
-              <select aria-label="Filter by account status" value={status} onChange={event => setFilter("status", event.target.value)}>
-                <option value="">Any status</option>
-                <option value="active">Active</option>
-                <option value="inactive">Inactive</option>
-                <option value="pending">Invitation pending</option>
-              </select>
-            </label>
+            <div className="activity-scope">
+              <label className="pill-select">
+                <select aria-label="Filter by role" value={role} onChange={event => setFilter("role", event.target.value)}>
+                  <option value="">Any role</option>
+                  {roles.map(({ key, name }) => <option key={key} value={key}>{name}s</option>)}
+                </select>
+              </label>
+              <label className="pill-select">
+                <select aria-label="Filter by account status" value={status} onChange={event => setFilter("status", event.target.value)}>
+                  <option value="">Any status</option>
+                  {Object.entries(statuses).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label>
+            </div>
           </div>
           {visible.length === 0 ? (
             <div className="catalog-surface">
-              <Empty title={search || status ? "No one matches" : "No one here yet"}
-                text={search || status ? "Try another search or status." : "Add a person and choose this department."}
-                action={search || status ? null
+              <Empty title={filtered ? "No one matches" : "No one here yet"}
+                text={filtered ? "Try another search, role or status."
+                  : rights.people ? "Add a person and choose this department." : "No one is in this department."}
+                action={filtered || !rights.people ? null
                   : <button className="button" onClick={() => setEditing("new")}><UserPlus size={15} aria-hidden="true" /> Add user</button>} />
             </div>
           ) : (
@@ -135,39 +165,49 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
                   <tbody key={group.id}>
                     {group.name && <tr className="people-group"><th scope="rowgroup" colSpan={5}>
                       {group.name}<span className="count">{group.rows.length}</span></th></tr>}
-                    {group.rows.map(person => (
-                      <tr key={person.id}>
+                    {group.rows.map(person => {
+                      const manages = rights.manages(person.role);
+                      const self = person.email.toLowerCase() === currentEmail.toLowerCase();
+                      return <tr key={person.id}>
                         <td>
                           <div className="person">
                             <span className="avatar" aria-hidden="true">{initials(person)}</span>
                             <span>
-                              <button className="person-name" onClick={() => setEditing(person)}>
+                              {manages ? <button className="person-name" onClick={() => setEditing(person)}>
                                 {person.fullName || person.email}
-                              </button>
+                              </button> : <span className="person-name read-only">{person.fullName || person.email}</span>}
                               <small>{person.userName}</small>
                             </span>
                           </div>
                         </td>
-                        <td><span className="person-email" title={person.email}>{person.email}</span></td>
-                        <td>{person.administrator ? <span className="role-pill">Administrator</span> : "User"}</td>
+                        <td><span className="person-email" title={person.email}>{person.email}</span>
+                          <small className="person-used">{person.lastUsedAt ? `Last used ${shortTime(person.lastUsedAt)}` : "Not used yet"}</small></td>
+                        <td>{person.role === "user" ? "User" : <span className="role-pill">{roleName(person.role)}</span>}</td>
                         <td><StatusPill person={person} /></td>
                         <td>
                           <div className="row-actions">
-                            <button className="icon-button" aria-label={`Edit ${person.fullName || person.email}`}
+                            <a className="icon-button" href={`#/sessions?person=${encodeURIComponent(person.id)}`}
+                              aria-label={`Sessions of ${person.fullName || person.email}`} data-tooltip="Sessions">
+                              <MonitorSmartphone size={15} />
+                            </a>
+                            {manages && <><button className="icon-button" aria-label={`Edit ${person.fullName || person.email}`}
                               data-tooltip="Edit" onClick={() => setEditing(person)}>
                               <Pencil size={15} />
                             </button>
-                            <button className="button small-button" disabled={pending === person.id ||
-                              (person.active && person.email.toLowerCase() === currentEmail.toLowerCase())}
-                              onClick={() => void toggleActive(person)}
+                            <button className="icon-button" data-tooltip="Suspend or restrict" disabled={self || !person.active}
+                              aria-label={`Account controls for ${person.fullName || person.email}`} onClick={() => setControlling(person)}>
+                              <ShieldBan size={15} />
+                            </button>
+                            <button className="button small-button" disabled={pending === person.id || (person.active && self)}
+                              onClick={() => person.active ? setDeactivating(person) : void activate(person)}
                               aria-label={`${person.active ? "Deactivate" : "Activate"} ${person.fullName || person.email}`}>
                               {pending === person.id && <span className="spinner" aria-hidden="true" />}
                               {person.active ? "Deactivate" : "Activate"}
-                            </button>
+                            </button></>}
                           </div>
                         </td>
-                      </tr>
-                    ))}
+                      </tr>;
+                    })}
                   </tbody>
                 ))}
               </table>
@@ -176,6 +216,16 @@ export function UsersPage({ params, currentEmail }: { params: URLSearchParams; c
         </section>
       </div>
 
+      {deactivating && (
+        <ConfirmDialog title={`Deactivate ${deactivating.fullName || deactivating.email}?`} confirm="Deactivate"
+          onClose={() => setDeactivating(undefined)} onConfirm={() => people.setActive(deactivating.id, false)}
+          onDone={() => { setNotice(`${deactivating.fullName || deactivating.email} is now inactive.`); refresh(); }}>
+          <p>They are signed out everywhere at once and can't sign in until you activate them again. Their details,
+            favorites and history are kept.</p>
+        </ConfirmDialog>
+      )}
+      {controlling && <AccountControls person={controlling} onClose={() => setControlling(undefined)}
+        onDone={message => { setNotice(message); refresh(); }} />}
       {editing && (
         <PersonDialog
           person={editing === "new" ? undefined : editing}
@@ -202,7 +252,12 @@ function IndexItem({ label, count, active, onSelect }: { label: string; count: n
 
 function StatusPill({ person }: { person: Person }) {
   if (!person.active) return <span className="status-pill status-inactive">Inactive</span>;
+  if (person.suspendedUntil) return <span className="status-pill status-stopped"
+    title={`Until ${dateAndTime(person.suspendedUntil)}${person.suspendedReason ? `: ${person.suspendedReason}` : ""}`}>Suspended</span>;
+  if (person.locked) return <span className="status-pill status-stopped" title="Too many wrong passwords">Locked</span>;
   if (person.invitationPending) return <span className="status-pill status-needs-login">Invitation pending</span>;
+  if (person.restricted) return <span className="status-pill status-needs-login"
+    title={`Can't run reports${person.restrictedReason ? `: ${person.restrictedReason}` : ""}`}>Restricted</span>;
   return <span className="status-pill status-ready">Active</span>;
 }
 
@@ -215,8 +270,9 @@ function PersonDialog({ person, departments, defaultDepartment, self, onClose, o
   onSaved: (message: string) => void;
 }) {
   const creating = !person;
+  const { administer } = useRights();
   const [form, setForm] = useState<Required<Omit<PersonInput, "password">> & { password: string }>({
-    role: person?.administrator ? "administrator" : "user",
+    role: person?.role ?? "user",
     fullName: person?.fullName ?? "",
     userName: person?.userName ?? "",
     email: person?.email ?? "",
@@ -325,11 +381,11 @@ function PersonDialog({ person, departments, defaultDepartment, self, onClose, o
             </Field>
             <Field label="Role" error={errors.role}
               hint={self && form.role === "administrator" ? "You can't remove your own administrator role."
-                : form.role === "administrator" ? "Sees every report and manages the workspace." : "Uses reports only."}>
-              <select value={form.role} aria-invalid={!!errors.role} disabled={self && form.role === "administrator"}
-                onChange={event => set("role", event.target.value as PersonInput["role"] & string)}>
-                <option value="user">User</option>
-                <option value="administrator">Administrator</option>
+                : !administer ? "Only an administrator can give someone another role."
+                : roles.find(({ key }) => key === form.role)?.does}>
+              <select value={form.role} aria-invalid={!!errors.role} disabled={!administer || (self && form.role === "administrator")}
+                onChange={event => set("role", event.target.value as RoleKey)}>
+                {roles.map(({ key, name }) => <option key={key} value={key}>{name}</option>)}
               </select>
             </Field>
           </div>
@@ -364,7 +420,7 @@ function PersonDialog({ person, departments, defaultDepartment, self, onClose, o
             <input type="checkbox" checked={form.active} disabled={self && form.active}
               onChange={event => set("active", event.target.checked)} />
             <span>Active account<small>{self ? "You can't deactivate your own account."
-              : "Inactive people can't sign in and are signed out within a minute."}</small></span>
+              : "Inactive people can't sign in, and are signed out at once."}</small></span>
           </label>
 
           {failure && <p className="error-banner" role="alert">{failure}</p>}

@@ -4,6 +4,7 @@ import { ErrorState, PageHeader } from "../components/Workspace";
 import { ReportAccessSkeleton } from "../components/Skeleton";
 import { ReportGlyph } from "../components/ReportGlyph";
 import { navigate, useAsync } from "../hooks/useHub";
+import { useRights } from "../services/HubContext";
 import {
   FormError, reportAccess, type Assignments, type DepartmentCollection, type LibraryReport,
 } from "../services/people";
@@ -17,9 +18,11 @@ const dragType = "application/x-efi-report";
  * each department on the right holds its own collection. Dropping a report into a department copies it
  * there — the library and every other department are untouched. Dragging between departments moves it
  * (hold Ctrl to copy instead); dragging a report back to the library takes it out of that department.
- * Everything can also be done without a mouse from each report's "Departments" button.
+ * Everything can also be done without a mouse from each report's "Departments" button. Someone who may only look sees
+ * the same board, without anything to change it with.
  */
 export function ReportAccessPage({ params }: { params: URLSearchParams }) {
+  const { administer } = useRights();
   const [revision, setRevision] = useState(0);
   const loaded = useAsync(() => reportAccess.list(), [revision]);
   // Local copy of the collections, updated optimistically while requests are in flight.
@@ -143,7 +146,7 @@ export function ReportAccessPage({ params }: { params: URLSearchParams }) {
   const libraryZone = zone("library", value => { if (value.from) unassign(value.from, value.reportId); },
     value => !!value?.from);
 
-  if (loaded.error && !loaded.data) return <><PageHeader title="Report access" /><ErrorState text={loaded.error} retry={loaded.retry} /></>;
+  if (loaded.error && !loaded.data) return <><PageHeader title="Report access" /><ErrorState text={loaded.error} retry={loaded.retry} retryAt={loaded.retryAt} retrying={loaded.loading} /></>;
   if (!data) return <div className="access"><PageHeader title="Report access" /><ReportAccessSkeleton /></div>;
 
   const dropping = drag?.from ? "Drop on a department to move it (hold Ctrl to copy), or back here to remove it"
@@ -188,9 +191,9 @@ export function ReportAccessPage({ params }: { params: URLSearchParams }) {
                 const open = expanded === report.id;
                 return (
                   <li key={report.id} className={`access-report${drag?.reportId === report.id && !drag.from ? " dragging" : ""}`}
-                    draggable onDragStart={event => start(event, { reportId: report.id })} onDragEnd={end}>
+                    draggable={administer} onDragStart={event => start(event, { reportId: report.id })} onDragEnd={end}>
                     <div className="access-report-main">
-                      <GripVertical size={14} className="grip" aria-hidden="true" />
+                      {administer && <GripVertical size={14} className="grip" aria-hidden="true" />}
                       <ReportGlyph name={report.name} size={26} />
                       <div className="access-report-text">
                         <strong title={report.name}>{report.name}</strong>
@@ -203,7 +206,7 @@ export function ReportAccessPage({ params }: { params: URLSearchParams }) {
                     </div>
                     <AccessSummary access={access} />
                     {open && (
-                      <DepartmentPicker id={`access-${report.id}`} report={report} departments={departments}
+                      <DepartmentPicker id={`access-${report.id}`} report={report} departments={departments} fixed={!administer}
                         onChange={(departmentId, add) => add ? assign(departmentId, report.id) : unassign(departmentId, report.id)} />
                     )}
                   </li>
@@ -218,12 +221,13 @@ export function ReportAccessPage({ params }: { params: URLSearchParams }) {
             <h2 id="board-title">Departments</h2>
             {saving > 0 ? <span className="save-status"><span className="spinner" aria-hidden="true" /> Saving…</span>
               : savedOnce && <span className="save-status"><Check size={13} aria-hidden="true" /> All changes saved</span>}
-            <p>{drag ? dropping : "Drag reports onto a department. Its people can then open and run them."}</p>
+            <p>{drag ? dropping : administer ? "Drag reports onto a department. Its people can then open and run them."
+              : "The reports each department's people can open. An administrator changes them."}</p>
           </header>
           <div className="access-departments">
             {departments.map(department => (
               <DepartmentCard key={department.id} department={department} reports={byId}
-                over={over === department.id} dragging={drag}
+                over={over === department.id} dragging={drag} fixed={!administer}
                 zone={departmentZone(department)}
                 onDragStart={(event, reportId) => start(event, { reportId, from: department.id })}
                 onDragEnd={end}
@@ -240,10 +244,12 @@ export function ReportAccessPage({ params }: { params: URLSearchParams }) {
  * The keyboard-friendly way to choose which departments can open a report: a compact checklist, with a
  * filter once there are more departments than fit comfortably at a glance.
  */
-function DepartmentPicker({ id, report, departments, onChange }: {
+function DepartmentPicker({ id, report, departments, fixed, onChange }: {
   id: string;
   report: LibraryReport;
   departments: DepartmentCollection[];
+  /** Shown to look at only. */
+  fixed: boolean;
   onChange: (departmentId: string, add: boolean) => void;
 }) {
   const [filter, setFilter] = useState("");
@@ -269,7 +275,7 @@ function DepartmentPicker({ id, report, departments, onChange }: {
           const has = department.reportIds.includes(report.id);
           return (
             <label key={department.id} className={`access-picker-option${has ? " checked" : ""}`}>
-              <input type="checkbox" checked={has} onChange={() => onChange(department.id, !has)} />
+              <input type="checkbox" checked={has} disabled={fixed} onChange={() => onChange(department.id, !has)} />
               <span title={department.name}>{department.name}</span>
             </label>
           );
@@ -292,11 +298,12 @@ function AccessSummary({ access }: { access: DepartmentCollection[] }) {
   );
 }
 
-function DepartmentCard({ department, reports, over, dragging, zone, onDragStart, onDragEnd, onRemove }: {
+function DepartmentCard({ department, reports, over, dragging, fixed, zone, onDragStart, onDragEnd, onRemove }: {
   department: DepartmentCollection;
   reports: Map<string, LibraryReport>;
   over: boolean;
   dragging?: Drag;
+  fixed: boolean;
   zone: Record<string, (event: DragEvent) => void>;
   onDragStart: (event: DragEvent, reportId: string) => void;
   onDragEnd: () => void;
@@ -318,19 +325,19 @@ function DepartmentCard({ department, reports, over, dragging, zone, onDragStart
         </span>
       </header>
       {held.length === 0 ? (
-        <p className="access-department-empty">{over ? "Release to add" : "Drop reports here"}</p>
+        <p className="access-department-empty">{fixed ? "No reports" : over ? "Release to add" : "Drop reports here"}</p>
       ) : (
         <ul className={held.length > 3 ? "scrolls" : undefined} tabIndex={held.length > 3 ? 0 : undefined}
           aria-label={`Reports in ${department.name}`}>
           {held.map(report => (
-            <li key={report.id} draggable onDragStart={event => onDragStart(event, report.id)} onDragEnd={onDragEnd}
+            <li key={report.id} draggable={!fixed} onDragStart={event => onDragStart(event, report.id)} onDragEnd={onDragEnd}
               className={dragging?.from === department.id && dragging.reportId === report.id ? "dragging" : ""}>
-              <GripVertical size={12} className="grip" aria-hidden="true" />
+              {!fixed && <GripVertical size={12} className="grip" aria-hidden="true" />}
               <span title={report.name}>{report.name}</span>
-              <button className="icon-button" aria-label={`Remove ${report.name} from ${department.name}`}
+              {!fixed && <button className="icon-button" aria-label={`Remove ${report.name} from ${department.name}`}
                 data-tooltip="Remove" onClick={() => onRemove(report.id)}>
                 <X size={13} />
-              </button>
+              </button>}
             </li>
           ))}
         </ul>

@@ -31,6 +31,7 @@ internal static class Program
             {
                 report.Load(request.path);
                 var plan = Plan(report);
+                if (request.operation == "render") Step("opened");
                 var prompts = plan.Where(entry => entry.role == "prompt").Select(entry => entry.prompt).ToArray();
                 if (request.operation == "explain")
                 {
@@ -69,6 +70,10 @@ internal static class Program
                 ConfigureConnections(report, profiles);
                 foreach (ReportDocument subreport in report.Subreports)
                     ConfigureConnections(subreport, profiles);
+                // One sign-in per database the run uses, so "connected" is true when it is reported and a
+                // refused login stops the run here (exit code 7) instead of partway through reading data.
+                SignInOnce(report, profiles);
+                Step("connected");
 
                 report.Refresh();
                 var supplied = request.values ?? new Dictionary<string, object>();
@@ -94,8 +99,14 @@ internal static class Program
                     var prompt = byPrompt[item.promptName];
                     field.ApplyCurrentValues(Values(prompt, supplied));
                 }
-                using (var output = report.ExportToStream(ExportType(request.format)))
+                // Crystal reads the data and lays out the pages inside the export, as one call.
+                using (var output = Export(report, request.format))
+                {
+                    // Once exported the pages exist, so counting them costs nothing more.
+                    int pages = PageCount(report);
+                    Step(pages > 0 ? "formatted:" + pages.ToString(Culture) : "formatted");
                     output.CopyTo(Console.OpenStandardOutput());
+                }
                 return 0;
             }
         }
@@ -120,6 +131,25 @@ internal static class Program
     }
 
     /// <summary>
+    /// Runs the report and exports it. Left to itself, Crystal's data-only workbook packs each total row
+    /// into the first columns, so its figures stand under the wrong headings. Two settings together keep every
+    /// value in the column it is printed in, and either one alone moves the records of some report: columns
+    /// taken from the report's own layout rather than a fixed width, and blank cells kept where nothing prints.
+    /// The short export call can't carry settings, hence the request.
+    /// </summary>
+    private static Stream Export(ReportDocument report, string format)
+    {
+        var type = ExportType(format);
+        if (type == ExportFormatType.PortableDocFormat) return report.ExportToStream(type);
+        var layout = ExportOptions.CreateDataOnlyExcelFormatOptions();
+        layout.ExcelUseConstantColumnWidth = false;
+        layout.MaintainRelativeObjectPosition = true;
+        layout.ExportObjectFormatting = true;
+        var options = new ExportOptions { ExportFormatType = type, ExportFormatOptions = layout };
+        return report.FormatEngine.ExportToStream(new ExportRequestContext { ExportInfo = options });
+    }
+
+    /// <summary>
     /// The export a run produces. Excel is the data-only workbook (.xlsx) where the installed runtime
     /// has it, else the legacy data-only sheet (.xls). Looked up by name so the worker builds against
     /// any Crystal runtime version.
@@ -132,6 +162,44 @@ internal static class Program
             if (Enum.IsDefined(typeof(ExportFormatType), name))
                 return (ExportFormatType)Enum.Parse(typeof(ExportFormatType), name);
         throw new NotSupportedException("Excel export is unavailable.");
+    }
+
+    /// <summary>
+    /// Tells the Hub that a step of a run has finished: one line on standard error, which the Hub reads
+    /// as it arrives. Only fixed step names and counts are written, never report data or connection details.
+    /// </summary>
+    private static void Step(string step)
+    {
+        Console.Error.WriteLine("@1r:step:" + step);
+        Console.Error.Flush();
+    }
+
+    /// <summary>The number of pages of a report that has been exported, or 0 when the runtime can't say.</summary>
+    private static int PageCount(ReportDocument report)
+    {
+        try { return report.FormatEngine.GetLastPageNumber(new ReportPageRequestContext()); }
+        catch (Exception) { return 0; }
+    }
+
+    /// <summary>Tests the sign-in of each database the report and its subreports use, once per database.</summary>
+    private static void SignInOnce(ReportDocument report, Profile[] profiles)
+    {
+        var tested = new HashSet<Profile>();
+        var documents = new List<ReportDocument> { report };
+        foreach (ReportDocument subreport in report.Subreports) documents.Add(subreport);
+        foreach (var document in documents)
+        {
+            foreach (Table table in document.Database.Tables)
+            {
+                var info = table.LogOnInfo.ConnectionInfo;
+                string provider = Provider(info);
+                // ConfigureConnections has already matched every table to exactly one profile.
+                var profile = profiles.Single(candidate => Same(candidate.source, info.ServerName)
+                    && Same(candidate.database, info.DatabaseName) && Same(candidate.provider, provider));
+                if (!tested.Add(profile)) continue;
+                if (!table.TestConnectivity()) throw new SignInRefusedException();
+            }
+        }
     }
 
     private sealed class MissingCredentialException : Exception { }

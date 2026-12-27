@@ -1,39 +1,44 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { autoRunWindow, readLastRun, refreshedHere, saveLastRun } from "../services/lastRun";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { apiRequest, ApiError, csrfToken } from "../services/api";
 import { workspaceRequest } from "../services/liveRepository";
+import { failureMessage } from "../services/network";
+import { reportFinished } from "../services/attention";
 import {
-  AlertCircle, ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, CalendarDays, Check, ChevronDown, Clock3, Database, Download, ExternalLink, FileSpreadsheet,
-  Eye, FileText, Maximize, Minimize, Plus, Printer, RotateCcw, Search, SlidersHorizontal, Table2, X,
+  AlertCircle, ArrowLeft, BookmarkPlus, CalendarClock, Check, Clock3, Database, Download, ExternalLink, FileSpreadsheet,
+  Eye, FileText, Info, Maximize, Printer, RotateCcw, SlidersHorizontal, X,
 } from "lucide-react";
 import { ErrorState } from "../components/Workspace";
 import { ReportFormSkeleton, Skeleton } from "../components/Skeleton";
+import { ScheduleDialog } from "../components/ScheduleDialog";
+import { RemoveSetDialog, SavedSetList, SaveSetDialog } from "../components/SavedSets";
+import { resolveMoving, type SavedSet } from "../services/savedSets";
 import { DatabaseLoginForm } from "../components/DatabaseLoginForm";
 import { useHub } from "../services/HubContext";
+import { loadFailure, useAutoRetry, type LoadFailure } from "../hooks/useAutoRetry";
 import { ReportGlyph } from "../components/ReportGlyph";
 import { Modal } from "../components/Dialog";
-import { readWorkbook } from "../services/xlsx";
-import { PdfViewer } from "../components/PdfViewer";
-import { RunProgress, rememberRun, type RunPhase } from "../components/RunProgress";
+import { ReportDetails } from "../components/ReportDetails";
+import { PdfViewer, printPdf } from "../components/PdfViewer";
+import {
+  collect, emptyValue, fitting, isDateKind, ParameterField, type Prompt, type Values,
+} from "../components/ReportParameters";
+import { RunProgress, rememberRun, recordEvent, type RunSteps } from "../components/RunProgress";
+import { BrokenRunStream, readRenderStream, renderStreamType, RunStreamError, type RunEvent } from "../services/renderStream";
 import { useBlockingOperation, useOperation } from "../services/operations";
 import type { Report } from "../types";
 
 type Entry = { id: string; name: string; category: string };
-type Prompt = {
-  name: string; label: string; kind: string; optional: boolean;
-  multiple: boolean; range: boolean; choices: string[];
-};
 // A database a report uses, as an administrator sees it. People who are not administrators get no
 // connection details at all: only whether the report is ready to run.
 type Connection = { id: string; label: string; status: "ready" | "needs-login" | "unconfigured" };
 // When setupRequired is true the server withholds the prompts: the report cannot run yet.
 type Detail = Omit<Entry, "category"> & {
   version: string; prompts: Prompt[]; setupRequired?: boolean; canConfigure?: boolean; connections?: Connection[];
+  /** Parameters saved for this report; missing from a server that can't save them. */
+  sets?: SavedSet[]; canShare?: boolean;
 };
 
-type Range = { start: string; end: string };
-/** What a parameter holds while it is being filled in. */
-type Value = string | string[] | Range | Range[];
-type Values = Record<string, Value>;
 type Format = "pdf" | "xlsx";
 
 class PromptError extends Error {
@@ -47,7 +52,9 @@ class SetupError extends Error {}
 
 const notReady = "An administrator still needs to connect it to its database. Try again later, or contact your "
   + "administrator if you need it now.";
+const restrictedNote = "An administrator has stopped your account running reports. You can still browse them. Contact your administrator.";
 const setupMessages: Record<string, string> = {
+  "account-restricted": restrictedNote,
   "datasource-needs-setup": notReady,
   "datasource-signin-failed": "Its saved database login is no longer accepted. Please contact your administrator.",
 };
@@ -58,350 +65,66 @@ const oversizedRequest = "The report parameters are too large. Reduce the number
 // server's "took too long" answer arrives before the browser gives up. Raise both together.
 const runTimeout = 330000;
 
+/** Why a run failed, from its status and problem details: the plain response's, or a streamed run's error event. */
+function failureOf(status: number, problem: { code?: unknown; errors?: unknown } | null, format: Format): Error {
+  if (status === 409) return new ApiError(409);
+  const code = typeof problem?.code === "string" ? problem.code : "";
+  if (Object.hasOwn(setupMessages, code)) return new SetupError(setupMessages[code]);
+  if (code === "datasource-unavailable")
+    return new RenderError("The report's database could not be reached. Try again or contact your administrator.");
+  if (status === 413) return new RenderError(oversizedRequest);
+  if (status === 429) return new RenderError("The report engine is busy. Try again shortly.");
+  if (status === 504) return new RenderError("The report took too long. Try again.");
+  if (status === 503) return new RenderError("The report catalog is unavailable. Try again shortly.");
+  if (status === 403 || status === 404) return new RenderError("This report is no longer available to your account.");
+  if (status === 400 && problem?.errors && typeof problem.errors === "object") {
+    const errors = Object.fromEntries(Object.keys(problem.errors).map(name => [
+      name, [name === "values" ? "Check the submitted parameters." : "Enter a valid value for this parameter."],
+    ]));
+    return new PromptError(errors);
+  }
+  return new RenderError(format === "pdf" ? "The report could not be generated. Try again."
+    : "The Excel file could not be prepared. Try again.");
+}
+
+/**
+ * Runs a report. A PDF run with `onEvent` asks the server to report each step as it finishes (see
+ * services/renderStream); a server that doesn't answers with the file alone, which works the same way minus
+ * the steps.
+ */
 async function renderReport(report: Detail, values: Record<string, unknown>, format: Format, signal: AbortSignal,
-  onReceiving?: () => void) {
+  onEvent?: (event: RunEvent) => void) {
   const body = JSON.stringify({
     version: report.version, values, interactionId: crypto.randomUUID(), ...(format === "pdf" ? {} : { format }),
   });
   if (new TextEncoder().encode(body).length > maxRenderRequestBytes) throw new RenderError(oversizedRequest);
   const token = await csrfToken(signal);
+  const streamed = format === "pdf" && !!onEvent;
   const response = await apiRequest(`reports/${report.id}/render`, {
     method: "POST", signal,
-    headers: { "Content-Type": "application/json", "X-CSRF-TOKEN": token },
+    headers: {
+      "Content-Type": "application/json", "X-CSRF-TOKEN": token,
+      ...(streamed ? { Accept: `${renderStreamType}, application/pdf;q=0.9` } : {}),
+    },
     body,
   });
-  if (response.status === 409) throw new ApiError(409);
-  const problem = response.ok ? null : await response.json().catch(() => null);
-  const code = typeof problem?.code === "string" ? problem.code : "";
-  if (Object.hasOwn(setupMessages, code)) throw new SetupError(setupMessages[code]);
-  if (code === "datasource-unavailable")
-    throw new RenderError("The report's database could not be reached. Try again or contact your administrator.");
-  if (response.status === 413) throw new RenderError(oversizedRequest);
-  if (response.status === 429) throw new RenderError("The report engine is busy. Try again shortly.");
-  if (response.status === 504) throw new RenderError("The report took too long. Try again.");
-  if (response.status === 503) throw new RenderError("The report catalog is unavailable. Try again shortly.");
-  if (response.status === 403 || response.status === 404)
-    throw new RenderError("This report is no longer available to your account.");
-  if (response.status === 400 && problem?.errors && typeof problem.errors === "object") {
-    const errors = Object.fromEntries(Object.keys(problem.errors).map(name => [
-      name, [name === "values" ? "Check the submitted parameters." : "Enter a valid value for this parameter."],
-    ]));
-    throw new PromptError(errors);
-  }
   const type = response.headers.get("Content-Type")?.split(";")[0] ?? "";
-  const expected = format === "pdf" ? type === "application/pdf" : /spreadsheetml|ms-excel/.test(type);
-  if (!response.ok || !expected)
-    throw new RenderError(format === "pdf" ? "The report could not be generated. Try again."
-      : "The Excel file could not be prepared. Try again.");
-  // The server has finished its work; what is left is receiving the file.
-  onReceiving?.();
-  return response.blob();
-}
-
-/* ---------------------------------------------------------------- parameters */
-
-const isChoice = (prompt: Prompt) => prompt.choices.length > 0;
-const isDateKind = (kind: string) => kind === "Date" || kind === "DateTime";
-
-function emptyValue(prompt: Prompt): Value {
-  if (prompt.range) return prompt.multiple ? [{ start: "", end: "" }] : { start: "", end: "" };
-  return prompt.multiple ? [] : "";
-}
-
-function inputType(kind: string) {
-  return ({ Number: "number", Currency: "number", Date: "date", DateTime: "datetime-local", Time: "time" } as
-    Record<string, string>)[kind] ?? "text";
-}
-
-function inputStep(kind: string) {
-  return ["Number", "Currency"].includes(kind) ? "any" : ["Time", "DateTime"].includes(kind) ? 1 : undefined;
-}
-
-function comparable(kind: string, value: string) {
-  if (kind === "Number" || kind === "Currency") return Number(value);
-  return value;
-}
-
-/** Turns what was entered into the values the server expects, with a message for every problem. */
-function collect(prompts: Prompt[], values: Values) {
-  const submitted: Record<string, unknown> = Object.create(null);
-  const errors: Record<string, string[]> = Object.create(null);
-  for (const prompt of prompts) {
-    const value = values[prompt.name];
-    const ranges = prompt.range ? (prompt.multiple ? value as Range[] : [value as Range]) : [];
-    if (prompt.range) {
-      const complete: Range[] = [];
-      for (const range of ranges) {
-        if (!range.start && !range.end) continue;
-        if (!range.start || !range.end) { errors[prompt.name] = ["Enter both range endpoints."]; break; }
-        if (comparable(prompt.kind, range.start) > comparable(prompt.kind, range.end)) {
-          errors[prompt.name] = ["The start must come before the end."]; break;
-        }
-        complete.push({ start: range.start, end: range.end });
-      }
-      if (errors[prompt.name]) continue;
-      if (complete.length) submitted[prompt.name] = prompt.multiple ? complete : complete[0];
-      else if (!prompt.optional) errors[prompt.name] = ["Enter a start and an end."];
-      continue;
+  if (response.ok && streamed && type === renderStreamType) {
+    try {
+      return await readRenderStream(response, onEvent);
+    } catch (failure) {
+      if (failure instanceof RunStreamError) throw failureOf(failure.status, { code: failure.code }, format);
+      if (failure instanceof BrokenRunStream) throw new RenderError(failure.message);
+      throw failure;
     }
-    const items = (prompt.multiple ? value as string[] : [value as string]).map(item => item.trim()).filter(Boolean);
-    if (["Number", "Currency"].includes(prompt.kind) && items.some(item => !Number.isFinite(Number(item)))) {
-      errors[prompt.name] = ["Enter a number."]; continue;
-    }
-    if (items.length) submitted[prompt.name] = prompt.multiple ? items : items[0];
-    else if (!prompt.optional) errors[prompt.name] = [isChoice(prompt) || prompt.kind === "Boolean"
-      ? (prompt.multiple ? "Choose at least one value." : "Choose a value.")
-      : prompt.multiple ? "Add at least one value." : "Enter a value."];
   }
-  return { submitted, errors };
-}
-
-function FieldLabel({ prompt, htmlFor, id }: { prompt: Prompt; htmlFor?: string; id?: string }) {
-  const Tag = htmlFor ? "label" : "span";
-  // The "*" and "Optional" markers are drawn by CSS, so the label text stays the parameter's name.
-  return <Tag className={`rv-label ${prompt.optional ? "optional" : "required"}`} htmlFor={htmlFor} id={id}>
-    {prompt.label}
-  </Tag>;
-}
-
-function hint(prompt: Prompt) {
-  if (prompt.range && isDateKind(prompt.kind)) return "Pick a date range or use a shortcut.";
-  if (prompt.multiple && !isChoice(prompt) && !prompt.range) return "Type a value and press Enter to add it.";
-  if (prompt.multiple && isChoice(prompt)) return "Tick one or more, or type a value to add it.";
-  return "";
-}
-
-/** Shortcuts for date ranges, in local time. */
-function datePresets(kind: string): { label: string; range: () => Range }[] {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  const day = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-  const format = (date: Date, end: boolean) => kind === "DateTime" ? `${day(date)}T${end ? "23:59:59" : "00:00:00"}` : day(date);
-  const span = (start: Date, end: Date): Range => ({ start: format(start, false), end: format(end, true) });
-  const today = () => new Date();
-  return [
-    { label: "Today", range: () => span(today(), today()) },
-    { label: "Yesterday", range: () => { const date = today(); date.setDate(date.getDate() - 1); return span(date, date); } },
-    { label: "Last 7 days", range: () => { const start = today(); start.setDate(start.getDate() - 6); return span(start, today()); } },
-    { label: "This month", range: () => { const now = today(); return span(new Date(now.getFullYear(), now.getMonth(), 1), now); } },
-    { label: "Last month", range: () => { const now = today();
-      return span(new Date(now.getFullYear(), now.getMonth() - 1, 1), new Date(now.getFullYear(), now.getMonth(), 0)); } },
-  ];
-}
-
-type ControlProps = {
-  prompt: Prompt; id: string; value: Value; onChange: (value: Value) => void; invalid: boolean; describedBy?: string;
-};
-
-function ScalarInput({ prompt, id, value, onChange, invalid, describedBy, label }: ControlProps & { label?: string }) {
-  const validation = { "aria-invalid": invalid || undefined, "aria-describedby": describedBy,
-    "aria-required": !prompt.optional || undefined };
-  if (isChoice(prompt))
-    return <ComboInput prompt={prompt} id={id} value={value as string} onChange={onChange} label={label} validation={validation} />;
-  const numeric = ["Number", "Currency"].includes(prompt.kind);
-  return <input id={id} className="rv-input" value={value as string} aria-label={label}
-    type={inputType(prompt.kind)} step={inputStep(prompt.kind)} inputMode={numeric ? "decimal" : undefined}
-    maxLength={2048} autoComplete="off" spellCheck={false}
-    onChange={event => onChange(event.target.value)} {...validation} />;
-}
-
-/** A text field with the parameter's list of values as suggestions: pick one, or type any other value. */
-function ComboInput({ prompt, id, value, onChange, label, validation }: {
-  prompt: Prompt; id: string; value: string; onChange: (value: Value) => void; label?: string;
-  validation: Record<string, unknown>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(-1);
-  const input = useRef<HTMLInputElement>(null);
-  const term = value.trim().toLowerCase();
-  const options = !term || prompt.choices.includes(value) ? prompt.choices
-    : prompt.choices.filter(choice => choice.toLowerCase().includes(term));
-  const listId = `${id}-list`;
-  const showing = open && options.length > 0;
-  // The list floats over everything (it is not clipped by a scrolling dialog), below the field or above
-  // it when there is no room. Scrolling or resizing closes it rather than leaving it behind.
-  const [place, setPlace] = useState<CSSProperties>();
-  useEffect(() => {
-    if (!showing || !input.current) return;
-    const box = input.current.getBoundingClientRect();
-    const height = Math.min(220, options.length * 34 + 10);
-    const below = window.innerHeight - box.bottom - 8 >= height || box.top < height + 8;
-    setPlace({ position: "fixed", left: box.left, width: box.width,
-      ...(below ? { top: box.bottom + 4 } : { bottom: window.innerHeight - box.top + 4 }) });
-    const close = (event: Event) => { if (!(event.target instanceof Node && listRef.current?.contains(event.target))) setOpen(false); };
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("resize", close);
-    return () => { window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); };
-  }, [showing, options.length]);
-  const listRef = useRef<HTMLUListElement>(null);
-  const pick = (choice: string) => { onChange(choice); setOpen(false); setActive(-1); };
-  return <div className="rv-combo">
-    <input ref={input} id={id} className="rv-input" role="combobox" aria-label={label} aria-autocomplete="list"
-      aria-expanded={showing} aria-controls={listId} aria-activedescendant={showing && active >= 0 ? `${listId}-${active}` : undefined}
-      value={value} placeholder="Select or type a value" autoComplete="off" spellCheck={false} maxLength={2048}
-      inputMode={["Number", "Currency"].includes(prompt.kind) ? "decimal" : undefined}
-      onChange={event => { onChange(event.target.value); setOpen(true); setActive(-1); }}
-      onClick={() => setOpen(true)}
-      onBlur={() => setOpen(false)}
-      onKeyDown={event => {
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          setOpen(true);
-          const step = event.key === "ArrowDown" ? 1 : -1;
-          setActive(current => (current + step + options.length) % Math.max(options.length, 1));
-        } else if (event.key === "Enter" && showing && active >= 0) {
-          event.preventDefault();
-          pick(options[active]);
-        } else if (event.key === "Escape" && showing) {
-          // Close the list, not the dialog around it.
-          event.preventDefault();
-          event.stopPropagation();
-          setOpen(false);
-        }
-      }} {...validation} />
-    <button type="button" className="rv-combo-toggle" tabIndex={-1} aria-label={`Show ${prompt.label} values`}
-      onMouseDown={event => event.preventDefault()}
-      onClick={() => { setOpen(current => !current); input.current?.focus(); }}><ChevronDown size={15} /></button>
-    {showing && <ul ref={listRef} id={listId} role="listbox" className="rv-combo-list" style={place}
-      aria-label={`${prompt.label} values`}>
-      {options.map((choice, index) => <li key={choice} id={`${listId}-${index}`} role="option" aria-selected={choice === value}
-        className={index === active ? "active" : undefined}
-        onMouseDown={event => { event.preventDefault(); pick(choice); }}>
-        <span>{choice}</span>{choice === value && <Check size={14} aria-hidden="true" />}
-      </li>)}
-    </ul>}
-  </div>;
-}
-
-function BooleanInput({ prompt, id, value, onChange, invalid, describedBy }: ControlProps) {
-  return <div className="rv-segmented" role="radiogroup" aria-labelledby={`${id}-label`} aria-describedby={describedBy}
-    aria-invalid={invalid || undefined}>
-    {[["true", "Yes"], ["false", "No"]].map(([choice, text]) => <label key={choice} className="rv-segment">
-      <input type="radio" name={id} value={choice} checked={value === choice} onChange={() => onChange(choice)} />
-      <span>{text}</span>
-    </label>)}
-    {prompt.optional && value !== "" && <button type="button" className="rv-link" onClick={() => onChange("")}>Clear</button>}
-  </div>;
-}
-
-function ChoiceList({ prompt, id, value, onChange, invalid, describedBy }: ControlProps) {
-  const selected = value as string[];
-  const [filter, setFilter] = useState("");
-  const typed = filter.trim();
-  const term = typed.toLowerCase();
-  // Values someone typed in that are not in the report's list are shown, ticked, first.
-  const all = [...selected.filter(item => !prompt.choices.includes(item)), ...prompt.choices];
-  const shown = all.filter(choice => choice.toLowerCase().includes(term));
-  const canAdd = typed !== "" && !all.some(choice => choice.toLowerCase() === term) && selected.length < 100;
-  const toggle = (choice: string) => onChange(selected.includes(choice)
-    ? selected.filter(item => item !== choice) : [...selected, choice]);
-  const add = () => { if (canAdd) { onChange([...selected, typed]); setFilter(""); } };
-  return <div className={`rv-choice-list${invalid ? " invalid" : ""}`}>
-    <div className="rv-choice-search">
-      <Search size={14} aria-hidden="true" />
-      <input type="search" placeholder="Search or add a value" aria-label={`Search or add ${prompt.label}`} value={filter}
-        onChange={event => setFilter(event.target.value)}
-        onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); add(); } }} />
-      {canAdd && <button type="button" className="rv-link" onClick={add}><Plus size={13} /> Add “{typed}”</button>}
-    </div>
-    <div className="rv-choice-options" role="group" aria-labelledby={`${id}-label`} aria-describedby={describedBy}>
-      {shown.map(choice => <label key={choice} className="rv-check">
-        <input type="checkbox" checked={selected.includes(choice)} onChange={() => toggle(choice)} />
-        <span>{choice}</span>
-      </label>)}
-      {!shown.length && <p className="rv-muted">{canAdd ? "Not in the list. Press Enter to add it." : "No values match."}</p>}
-    </div>
-    <div className="rv-choice-footer">
-      <span>{selected.length} selected</span>
-      <span>
-        <button type="button" className="rv-link" onClick={() => onChange([...new Set([...selected, ...shown])])}>Select all</button>
-        <button type="button" className="rv-link" disabled={!selected.length} onClick={() => onChange([])}>Clear</button>
-      </span>
-    </div>
-  </div>;
-}
-
-function TagInput({ prompt, id, value, onChange, invalid, describedBy }: ControlProps) {
-  const items = value as string[];
-  const [draft, setDraft] = useState("");
-  const add = () => {
-    const next = draft.split(/[,\n]/).map(item => item.trim()).filter(item => item && !items.includes(item));
-    if (next.length) onChange([...items, ...next].slice(0, 100));
-    setDraft("");
-  };
-  return <div className={`rv-tags${invalid ? " invalid" : ""}`}>
-    {items.map(item => <span key={item} className="rv-tag">{item}
-      <button type="button" aria-label={`Remove ${item}`} onClick={() => onChange(items.filter(other => other !== item))}>
-        <X size={12} /></button></span>)}
-    <input id={id} className="rv-tag-input" value={draft} type={inputType(prompt.kind) === "number" ? "text" : inputType(prompt.kind)}
-      inputMode={["Number", "Currency"].includes(prompt.kind) ? "decimal" : undefined}
-      placeholder={items.length ? "Add another" : "Type and press Enter"} aria-invalid={invalid || undefined}
-      aria-describedby={describedBy} autoComplete="off"
-      onChange={event => setDraft(event.target.value)} onBlur={add}
-      onKeyDown={event => {
-        if (event.key === "Enter" || event.key === ",") { event.preventDefault(); add(); }
-        else if (event.key === "Backspace" && !draft && items.length) onChange(items.slice(0, -1));
-      }} />
-  </div>;
-}
-
-function RangeInput({ prompt, id, value, onChange, invalid, describedBy }: ControlProps) {
-  const ranges = prompt.multiple ? value as Range[] : [value as Range];
-  const update = (index: number, next: Range) => {
-    const all = ranges.map((range, position) => position === index ? next : range);
-    onChange(prompt.multiple ? all : all[0]);
-  };
-  const scalar = { ...prompt, range: false, multiple: false };
-  return <div className="rv-ranges">
-    {ranges.map((range, index) => <div key={index} className="rv-range">
-      <div className="rv-range-end">
-        <label htmlFor={`${id}-${index}-start`} className="rv-sublabel">From</label>
-        <ScalarInput prompt={scalar} id={`${id}-${index}-start`} value={range.start} invalid={invalid} describedBy={describedBy}
-          onChange={start => update(index, { ...range, start: start as string })} />
-      </div>
-      <span className="rv-range-dash" aria-hidden="true">–</span>
-      <div className="rv-range-end">
-        <label htmlFor={`${id}-${index}-end`} className="rv-sublabel">To</label>
-        <ScalarInput prompt={scalar} id={`${id}-${index}-end`} value={range.end} invalid={invalid} describedBy={describedBy}
-          onChange={end => update(index, { ...range, end: end as string })} />
-      </div>
-      {prompt.multiple && ranges.length > 1 && <button type="button" className="icon-button rv-remove"
-        aria-label="Remove this range" onClick={() => onChange(ranges.filter((_, position) => position !== index))}>
-        <X size={14} /></button>}
-    </div>)}
-    {isDateKind(prompt.kind) && !prompt.multiple && <div className="rv-presets" aria-label={`${prompt.label} shortcuts`}>
-      <CalendarDays size={14} aria-hidden="true" />
-      {datePresets(prompt.kind).map(preset => <button type="button" key={preset.label} className="rv-chip"
-        onClick={() => onChange(preset.range())}>{preset.label}</button>)}
-    </div>}
-    {prompt.multiple && ranges.length < 100 && <button type="button" className="rv-link rv-add"
-      onClick={() => onChange([...ranges, { start: "", end: "" }])}><Plus size={14} /> Add range</button>}
-  </div>;
-}
-
-function ParameterField({ prompt, index, value, onChange, errors }: {
-  prompt: Prompt; index: number; value: Value; onChange: (value: Value) => void; errors?: string[];
-}) {
-  const id = `rv-param-${index}`;
-  const errorId = errors?.length ? `${id}-error` : undefined;
-  const hintText = hint(prompt);
-  const hintId = hintText ? `${id}-hint` : undefined;
-  const describedBy = [errorId, hintId].filter(Boolean).join(" ") || undefined;
-  const props: ControlProps = { prompt, id, value, onChange, invalid: !!errorId, describedBy };
-  const wide = prompt.range || (prompt.multiple && (isChoice(prompt) || !prompt.range));
-  const labelled = !prompt.range && !(prompt.multiple && isChoice(prompt)) && !(prompt.kind === "Boolean" && !isChoice(prompt));
-  let control: ReactNode;
-  if (prompt.range) control = <RangeInput {...props} />;
-  else if (prompt.multiple && isChoice(prompt)) control = <ChoiceList {...props} />;
-  else if (prompt.multiple) control = <TagInput {...props} />;
-  else if (prompt.kind === "Boolean" && !isChoice(prompt)) control = <BooleanInput {...props} />;
-  else control = <ScalarInput {...props} />;
-  return <div className={`rv-field${wide ? " wide" : ""}`} role={labelled ? undefined : "group"}
-    aria-labelledby={labelled ? undefined : `${id}-label`}>
-    <FieldLabel prompt={prompt} htmlFor={labelled ? id : undefined} id={`${id}-label`} />
-    {control}
-    {hintId && <p id={hintId} className="rv-hint">{hintText}</p>}
-    {errorId && <p id={errorId} className="rv-error">{errors!.join(" ")}</p>}
-  </div>;
+  if (!response.ok) throw failureOf(response.status, await response.json().catch(() => null), format);
+  const expected = format === "pdf" ? type === "application/pdf" : /spreadsheetml|ms-excel/.test(type);
+  if (!expected) throw failureOf(502, null, format);
+  // The server has finished its work; what is left is receiving the file.
+  const length = Number(response.headers.get("Content-Length")) || 0;
+  onEvent?.({ type: "receiving", elapsed: 0, length, received: 0 });
+  return response.blob();
 }
 
 /* ---------------------------------------------------------------- setup notices */
@@ -543,144 +266,12 @@ function save(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-/** Thousands separators for plain numbers; anything else (codes, percentages) is shown as exported. */
-function formatNumber(value: string | undefined) {
-  if (!value || !/^-?\d+(\.\d+)?$/.test(value)) return value;
-  return numberFormat.format(Number(value));
-}
-
-type Sort = { column: number; descending: boolean } | null;
-
-/**
- * The Table view: the same data as the Report view's layout, as plain rows and columns (one row per record,
- * no page headers, totals or formatting) so it can be searched, sorted and checked or copied without Excel.
- */
-function DataTable({ rows }: { rows: string[][] }) {
-  const [filter, setFilter] = useState("");
-  const [sort, setSort] = useState<Sort>(null);
-  const [header, ...body] = rows;
-  const numeric = useMemo(() => header.map((_, column) => {
-    const cells = body.map(row => row[column]).filter(value => value !== "");
-    return cells.length > 0 && cells.filter(value => /^-?[\d,]*\.?\d+%?$/.test(value)).length / cells.length >= 0.8;
-  }), [header, body]);
-  // Identifiers (barcodes, job or document numbers) stay exactly as exported.
-  const identifier = header.map(cell => /code|barcode|\bno\b|no\.|number|\bid\b|#|phone|pin|zip/i.test(cell));
-  const term = filter.trim().toLowerCase();
-  const shown = useMemo(() => {
-    const matching = term ? body.filter(row => row.some(value => value.toLowerCase().includes(term))) : body;
-    if (!sort) return matching;
-    const { column, descending } = sort;
-    const value = (row: string[]) => row[column] ?? "";
-    const compare = numeric[column]
-      ? (a: string[], b: string[]) => (Number(value(a).replace(/[,%]/g, "")) || 0) - (Number(value(b).replace(/[,%]/g, "")) || 0)
-      : (a: string[], b: string[]) => value(a).localeCompare(value(b), undefined, { numeric: true, sensitivity: "base" });
-    // Blank cells always go last, whichever way the column is sorted.
-    return [...matching].sort((a, b) => {
-      const blankA = value(a) === "", blankB = value(b) === "";
-      if (blankA || blankB) return Number(blankA) - Number(blankB);
-      return descending ? compare(b, a) : compare(a, b);
-    });
-  }, [body, term, sort, numeric]);
-  const toggleSort = (column: number) => setSort(current => current?.column !== column ? { column, descending: false }
-    : !current.descending ? { column, descending: true } : null);
-  const limit = 2000;
-  return <div className="rv-table-wrap">
-    <p className="rv-table-intro">
-      <Table2 size={14} aria-hidden="true" />
-      <span>The report's data as rows and columns, without the page layout. Search or sort any column to check
-        figures quickly; use <strong>Report</strong> to print and <strong>Excel</strong> to work with the data.</span>
-    </p>
-    <div className="rv-table-tools">
-      <span className="rv-muted">{term ? `${shown.length} of ${body.length}` : body.length} {body.length === 1 ? "row" : "rows"}
-        {" · "}{header.length} {header.length === 1 ? "column" : "columns"}</span>
-      <div className="rv-table-search">
-        <Search size={14} aria-hidden="true" />
-        <input type="search" placeholder="Search rows" aria-label="Search rows" value={filter}
-          onChange={event => setFilter(event.target.value)} />
-      </div>
-    </div>
-    <div className="rv-table-scroll" tabIndex={0} aria-label="Report data table">
-      <table className="rv-table">
-        <thead><tr>{header.map((cell, column) => {
-          const sorted = sort?.column === column ? sort.descending ? "descending" : "ascending" : undefined;
-          const name = cell || `Column ${column + 1}`;
-          return <th key={column} scope="col" className={numeric[column] ? "num" : undefined} aria-sort={sorted ?? "none"}>
-            <button type="button" className="rv-sort" onClick={() => toggleSort(column)} title={`Sort by ${name}`}>
-              {name}
-              {sorted === "ascending" ? <ArrowUp size={12} aria-hidden="true" />
-                : sorted === "descending" ? <ArrowDown size={12} aria-hidden="true" />
-                : <ArrowUpDown size={12} aria-hidden="true" className="rv-sort-idle" />}
-            </button></th>;
-        })}</tr></thead>
-        <tbody>
-          {shown.slice(0, limit).map((row, index) => <tr key={index}>
-            {header.map((_, column) => <td key={column} className={numeric[column] ? "num" : undefined}>
-              {numeric[column] && !identifier[column] ? formatNumber(row[column]) : row[column]}</td>)}
-          </tr>)}
-        </tbody>
-      </table>
-      {!shown.length && <p className="rv-table-empty">No rows match “{filter}”.</p>}
-    </div>
-    {shown.length > limit && <p className="rv-muted rv-table-note">Showing the first {limit} rows. Download Excel for all {shown.length}.</p>}
-  </div>;
-}
-
-function TableView({ excel, onDownload }: { excel: ReturnType<typeof useExcel>; onDownload: () => void }) {
-  const [rows, setRows] = useState<string[][] | null | undefined>();
-  const { status, blob, error, load } = excel;
-  useEffect(() => { if (status === "idle") void load(); }, [status, load]);
-  useEffect(() => {
-    if (!blob) return;
-    let current = true;
-    void blob.arrayBuffer().then(readWorkbook).catch(() => null).then(result => { if (current) setRows(result); });
-    return () => { current = false; };
-  }, [blob]);
-  if (status === "failed") return <FailedState message={error ?? ""} onRetry={() => void load()} />;
-  if (status !== "ready" || rows === undefined) return <div className="run-progress" role="status" aria-live="polite">
-    <div className="run-sheet" aria-hidden="true"><span /><span /><span /><span /></div>
-    {/* Two real steps: the server exports the data, then the browser arranges it into rows. */}
-    <p className="run-message" key={status}>
-      {status !== "ready" ? "Exporting the report's data" : "Arranging the rows"}
-      <span className="run-ellipsis" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
-    </p>
-  </div>;
-  if (rows === null) return <div className="rv-state">
-    <span className="rv-state-icon" aria-hidden="true"><FileSpreadsheet size={22} /></span>
-    <h3>This report's data can't be shown as a table</h3>
-    <p>Its layout doesn't export as simple rows and columns. Download it as Excel to work with the data, or use the
-      Report view to read and print it.</p>
-    <button type="button" className="button primary" onClick={onDownload}><FileSpreadsheet size={15} /> Download Excel</button>
-  </div>;
-  if (rows.length < 2) return <div className="rv-state">
-    <span className="rv-state-icon" aria-hidden="true"><Table2 size={22} /></span>
-    <h3>No data for these parameters</h3>
-    <p>The report ran but returned no rows. Try a wider date range or different values.</p>
-  </div>;
-  return <DataTable rows={rows} />;
-}
-
-/** Prints the PDF through a hidden frame, so printing never depends on how the page is shown. */
-function printPdf(url: string) {
-  const frame = document.createElement("iframe");
-  frame.className = "rv-print-frame";
-  frame.setAttribute("aria-hidden", "true");
-  frame.src = url;
-  frame.onload = () => {
-    try { frame.contentWindow?.focus(); frame.contentWindow?.print(); }
-    catch { window.open(url, "_blank", "noopener"); }
-    window.setTimeout(() => frame.remove(), 60000);
-  };
-  document.body.append(frame);
-}
-
 function Results({ report, output, refreshing, onChangeParameters }: {
   report: Detail; output: Output;
   /** A newer run in progress: its progress shows here, and this report stays visible but can't be used. */
   refreshing?: ReactNode;
   onChangeParameters?: () => void;
 }) {
-  const [view, setView] = useState<"layout" | "table">("layout");
   // Full screen: the result fills the browser window, so a long report can be read without the page around it.
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
@@ -701,23 +292,20 @@ function Results({ report, output, refreshing, onChangeParameters }: {
     const blob = await excel.load();
     if (blob) save(blob, `${report.name}.${blob.type.includes("ms-excel") ? "xls" : "xlsx"}`);
   };
+  const [scheduling, setScheduling] = useState<"asking" | "done">();
   const generated = new Date(output.finishedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   return <section className={`rv-card rv-results${refreshing ? " refreshing" : ""}${expanded ? " expanded" : ""}`} aria-label="Report results"
     aria-busy={!!refreshing}>
     {refreshing}
     <div className="rv-results-bar" inert={!!refreshing}>
-      <div className="rv-tabs" role="tablist" aria-label="Result view">
-        <button role="tab" aria-selected={view === "layout"} className="rv-tab" onClick={() => setView("layout")}
-          title="The report as it prints: its pages, headings and totals">
-          <FileText size={15} aria-hidden="true" /> Report</button>
-        <button role="tab" aria-selected={view === "table"} className="rv-tab" onClick={() => setView("table")}
-          title="The report's data as rows and columns you can search and sort">
-          <Table2 size={15} aria-hidden="true" /> Table</button>
-      </div>
       <p className="rv-results-meta" role="status"><Check size={13} aria-hidden="true" /> {generated} · {output.seconds}s</p>
       <div className="rv-results-actions">
         {onChangeParameters && <button type="button" className="button" onClick={onChangeParameters}>
           <SlidersHorizontal size={15} /> Change parameters</button>}
+        {scheduling === "done"
+          ? <a className="button" href="#/scheduled"><Check size={15} aria-hidden="true" /> <span>Scheduled</span></a>
+          : <button type="button" className="button" onClick={() => setScheduling("asking")}
+              title="Have this report ready every day, week or month"><CalendarClock size={15} aria-hidden="true" /> <span>Schedule</span></button>}
         <div className="rv-btn-group" role="group" aria-label="Export">
           <button type="button" className="rv-btn" onClick={() => void downloadExcel()} disabled={excel.status === "loading"}
             title="Download the data as an Excel workbook">
@@ -730,47 +318,57 @@ function Results({ report, output, refreshing, onChangeParameters }: {
           <a className="rv-btn rv-btn-icon" href={output.pdf} target="_blank" rel="noopener noreferrer"
             aria-label="Open the PDF in a new tab" title="Open in a new tab"><ExternalLink size={15} /></a>
         </div>
-        <button type="button" className={`button rv-expand${expanded ? " active" : ""}`} aria-pressed={expanded}
-          onClick={() => setExpanded(value => !value)} title={expanded ? "Exit full screen (Esc)" : "Show the report full screen"}>
-          {expanded ? <Minimize size={15} /> : <Maximize size={15} />}
-          <span>{expanded ? "Exit full screen" : "Full screen"}</span></button>
+        {/* In full screen the way back is a plain, round X at the top right, where people look for "close". */}
+        {expanded
+          ? <button type="button" className="rv-close" onClick={() => setExpanded(false)}
+              aria-label="Close full screen" title="Close full screen (Esc)"><X size={20} strokeWidth={2.4} aria-hidden="true" /></button>
+          : <button type="button" className="button rv-expand" onClick={() => setExpanded(true)} title="Show the report full screen">
+              <Maximize size={15} /><span>Full screen</span></button>}
       </div>
     </div>
-    {excel.status === "failed" && view === "layout" && <p className="error-banner rv-inline-error" role="alert">{excel.error}</p>}
-    <div className="rv-results-body" inert={!!refreshing}>
-      {view === "layout" ? <PdfViewer url={output.pdf} title={report.name} /> : <TableView excel={excel} onDownload={() => void downloadExcel()} />}
+    {scheduling === "asking" && <ScheduleDialog report={report} values={output.run.values}
+      onSaved={() => setScheduling("done")} onClose={() => setScheduling(current => current === "done" ? current : undefined)} />}
+    {excel.status === "failed" && <p className="error-banner rv-inline-error" role="alert">{excel.error}</p>}
+    {/* A click (or tap) on a page of the report opens it full screen: the obvious thing to try when it looks small. */}
+    <div className={`rv-results-body${!expanded ? " opens-full-screen" : ""}`} inert={!!refreshing}
+      onClick={event => {
+        if (expanded || refreshing) return;
+        if ((event.target as Element).closest(".pdfv-page")) setExpanded(true);
+      }}>
+      <PdfViewer url={output.pdf} title={report.name} />
     </div>
   </section>;
 }
 
 /* ---------------------------------------------------------------- the working area */
 
-/**
- * The parameters of the last run of each report, for this browser tab only (session storage is cleared
- * when the tab closes), so a page refresh brings the report straight back instead of asking again.
- */
-const lastRunKey = (report: Detail) => `1reports:last-run:${report.id}:${report.version}`;
+/** Last-run parameters are kept per report version (see services/lastRun). */
+const lastRunKey = (report: Detail) => `${report.id}:${report.version}`;
 
-function readLastRun(report: Detail): Values | null {
-  let saved: unknown;
-  try { saved = JSON.parse(sessionStorage.getItem(lastRunKey(report)) ?? "null"); } catch { return null; }
-  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
-  const stored = saved as Record<string, unknown>;
-  // Keep a saved value only if it still has the shape this parameter expects.
-  return Object.fromEntries(report.prompts.map(prompt => {
-    const empty = emptyValue(prompt);
-    const value = stored[prompt.name];
-    const fits = Array.isArray(empty) ? Array.isArray(value)
-      && value.every(item => typeof item === (prompt.range ? "object" : "string") && item !== null)
-      : typeof empty === "string" ? typeof value === "string"
-      : !!value && typeof value === "object" && !Array.isArray(value)
-        && typeof (value as Range).start === "string" && typeof (value as Range).end === "string";
-    return [prompt.name, fits ? value as Value : empty];
-  })) as Values;
+/** A saved set as the form holds it, with the dates that move worked out for today. */
+function fromSet(prompts: Prompt[], set: SavedSet): Values {
+  const today = (value: unknown): unknown => typeof value === "string" ? resolveMoving(value)
+    : Array.isArray(value) ? value.map(today)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, today(item)]))
+    : value;
+  return Object.fromEntries(prompts.map(prompt => {
+    const value = set.values[prompt.name];
+    return [prompt.name, fitting(prompt, isDateKind(prompt.kind) ? today(value) : value)];
+  }));
 }
 
-function saveLastRun(report: Detail, values: Values) {
-  try { sessionStorage.setItem(lastRunKey(report), JSON.stringify(values)); } catch { /* storage full or blocked */ }
+/**
+ * The last run's parameters, ready for the form, and whether the report may run with them straight away.
+ * It only runs on its own after a refresh of this very report within a few minutes of that run; otherwise the
+ * values just fill the form, except dates, which start empty so an old date is not run by mistake.
+ */
+function restoreLastRun(report: Detail): { values: Values; autoRun: boolean } | null {
+  const saved = readLastRun(lastRunKey(report));
+  if (!saved) return null;
+  const autoRun = refreshedHere() && Date.now() - saved.savedAt < autoRunWindow;
+  const values: Values = Object.fromEntries(report.prompts.map(prompt =>
+    [prompt.name, !autoRun && isDateKind(prompt.kind) ? emptyValue(prompt) : fitting(prompt, saved.values[prompt.name])]));
+  return { values, autoRun };
 }
 
 /** Where a report stands, for a page that runs several at once. */
@@ -789,25 +387,31 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
   report: Detail; onActivity: () => void; onReload: () => void; onBack: () => void; backLabel: string;
 } & BatchOptions) {
   const initial = () => Object.fromEntries(report.prompts.map(prompt => [prompt.name, emptyValue(prompt)])) as Values;
-  // After a refresh the last run's parameters come back and the report runs again straight away.
-  const [restored] = useState(() => report.setupRequired ? null : readLastRun(report));
-  const [values, setValues] = useState<Values>(() => restored ?? initial());
+  const restricted = !!useHub().audience?.restricted;
+  // The last run's parameters fill the form; the report only runs again by itself after a recent refresh.
+  const [restored] = useState(() => report.setupRequired ? null : restoreLastRun(report));
+  const [values, setValues] = useState<Values>(() => restored?.values ?? initial());
   const [run, setRun] = useState<Run | null>(() => {
     // Among several reports the values come back but nothing runs until asked: the engine runs few at a time.
-    if (!restored || inline) return null;
-    const { submitted, errors } = collect(report.prompts, restored);
+    if (!restored?.autoRun || inline || restricted) return null;
+    const { submitted, errors } = collect(report.prompts, restored.values);
     return Object.keys(errors).length ? null : { values: submitted, startedAt: Date.now() };
   });
   const [output, setOutput] = useState<Output | null>(null);
   /** The run whose request has ended (finished, failed or cancelled); `run` differs while one is in flight. */
   const [settled, setSettled] = useState<Run | null>(null);
-  const [phase, setPhase] = useState<RunPhase>("working");
+  /** What the server has told this run so far (see RunProgress). */
+  const [steps, setSteps] = useState<RunSteps>({});
   const [error, setError] = useState("");
   const [setupProblem, setSetupProblem] = useState("");
   const [stale, setStale] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
   // The parameters popup opens straight away when the report has any (unless it is being restored).
-  const [editing, setEditing] = useState(report.prompts.length > 0 && !report.setupRequired && !run && !inline);
+  const [editing, setEditing] = useState(report.prompts.length > 0 && !report.setupRequired && !restricted && !run && !inline);
+  const [sets, setSets] = useState(report.sets);
+  /** The parameters being saved under a name, and the saved set being removed: each has its own dialog. */
+  const [saving, setSaving] = useState<Record<string, unknown>>();
+  const [removing, setRemoving] = useState<SavedSet>();
   // On narrow screens the docked parameters fold away after each view, to give the results the screen.
   const [collapsed, setCollapsed] = useState(false);
   const form = useRef<HTMLFormElement>(null);
@@ -845,9 +449,9 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
     // closed run can't overwrite what is on screen.
     const current = () => !controller.signal.aborted;
     const end = () => { inFlight.current = false; setSettled(run); };
-    setPhase("working");
-    void renderReport(report, run.values, "pdf", signal, () => {
-      if (current()) setPhase("receiving");
+    setSteps({});
+    void renderReport(report, run.values, "pdf", signal, event => {
+      if (current()) setSteps(previous => recordEvent(previous, event, Date.now()));
     }).then(blob => {
       if (!current()) return;
       const finishedAt = Date.now();
@@ -856,6 +460,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
       setOutput({ pdf: URL.createObjectURL(blob), finishedAt, seconds, run });
       setError("");
       end();
+      reportFinished("ready", report.name);
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) {
         // Cancelled: back to what was on screen before (the previous result, if there was one).
@@ -863,6 +468,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
         return;
       }
       end();
+      reportFinished("failed", report.name);
       if (failure instanceof ApiError && failure.status === 409) {
         setStale(true);
         setError("The report changed. Reload it to get the current parameters.");
@@ -884,7 +490,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
 
   // Tell a page running several reports where this one stands.
   const submitRef = useRef<() => "started" | "invalid" | "unavailable">(() => "unavailable");
-  const status: RunStatus = report.setupRequired || setupProblem || stale ? "blocked"
+  const status: RunStatus = report.setupRequired || restricted || setupProblem || stale ? "blocked"
     : busy ? "running"
     : Object.keys(fieldErrors).length ? "invalid"
     : error ? "failed"
@@ -901,19 +507,20 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
     statusRef.current?.(outcome === "started" ? "running" : outcome === "invalid" ? "invalid" : "blocked");
   }, [runToken]);
 
+  if (restricted) return <NotReady title="You can't run reports just now" text={restrictedNote} onBack={onBack} backLabel={backLabel} />;
   if (report.setupRequired) return report.canConfigure
     ? <AdminSetup connections={report.connections ?? []} onDone={onReload} />
     : <NotReady onBack={onBack} backLabel={backLabel} />;
   if (setupProblem) return <>
     <NotReady title={setupProblem === notReady ? undefined : "This report can't run right now"} text={setupProblem}
       onBack={onBack} backLabel={backLabel} />
-    {report.canConfigure && <p className="rv-hint rv-admin-hint">Update the database login under Settings → Report databases.</p>}
+    {report.canConfigure && setupProblem !== restrictedNote && <p className="rv-hint rv-admin-hint">Update the database login under Settings → Report databases.</p>}
   </>;
 
-  const submit = (): "started" | "invalid" | "unavailable" => {
+  const submit = (chosen: Values = values): "started" | "invalid" | "unavailable" => {
     if (inFlight.current || busy) return "started";
     if (stale) return "unavailable";
-    const { submitted, errors } = collect(report.prompts, values);
+    const { submitted, errors } = collect(report.prompts, chosen);
     setFieldErrors(errors);
     if (Object.keys(errors).length) {
       setError("");
@@ -926,7 +533,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
     // The current result stays on screen until the new one is ready (or kept if the new run fails).
     setEditing(false);
     if (window.matchMedia?.("(max-width: 960px)").matches) setCollapsed(true);
-    saveLastRun(report, values);
+    saveLastRun(lastRunKey(report), chosen);
     setRun({ values: submitted, startedAt: Date.now() });
     return "started";
   };
@@ -935,6 +542,18 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
     setFieldErrors({});
   };
   submitRef.current = submit;
+  // Fills the form too, so what the report ran with is there to see, and to complete if the report has changed since.
+  const applySet = (set: SavedSet) => {
+    if (inFlight.current || busy || stale) return;
+    const chosen = fromSet(report.prompts, set);
+    setValues(chosen);
+    submit(chosen);
+  };
+  const saveParameters = () => {
+    const { submitted, errors } = collect(report.prompts, values);
+    setFieldErrors(errors);
+    if (!Object.keys(errors).length) setSaving({ ...submitted });
+  };
   const hasParameters = report.prompts.length > 0;
   const invalidCount = Object.keys(fieldErrors).filter(name => name !== "values").length;
   const runAgain = () => {
@@ -948,7 +567,19 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
   // beside the results, so a value can be changed and viewed again straight away.
   const docked = hasParameters && (inline || !!run || !!output);
 
+  const saveLink = sets && <button type="button" className="rv-link rv-save-set" onClick={saveParameters}>
+    <BookmarkPlus size={14} aria-hidden="true" /> Save these parameters</button>;
+  // Beside the form, not in it: each is a form of its own.
+  const setDialogs = <>
+    {saving && sets && <SaveSetDialog reportId={report.id} prompts={report.prompts} values={saving} sets={sets}
+      canShare={!!report.canShare} onClose={() => setSaving(undefined)}
+      onSaved={saved => setSets(all => [...(all ?? []).filter(set => set.id !== saved.id), saved]
+        .sort((a, b) => Number(b.mine) - Number(a.mine) || a.name.localeCompare(b.name)))} />}
+    {removing && <RemoveSetDialog reportId={report.id} set={removing} onClose={() => setRemoving(undefined)}
+      onRemoved={() => setSets(all => all?.filter(set => set.id !== removing.id))} />}
+  </>;
   const fields = <>
+    {sets && <SavedSetList prompts={report.prompts} sets={sets} onUse={applySet} onRemove={setRemoving} />}
     {report.prompts.map((prompt, index) => <ParameterField key={prompt.name} prompt={prompt} index={index}
       value={values[prompt.name]} errors={Object.hasOwn(fieldErrors, prompt.name) ? fieldErrors[prompt.name] : undefined}
       onChange={value => {
@@ -967,7 +598,8 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
   const problems = invalidCount > 0 && <p className="rv-error rv-summary" role="alert">
     {invalidCount === 1 ? "Check the highlighted parameter." : `Check the ${invalidCount} highlighted parameters.`}</p>;
 
-  const progress = (compact: boolean) => run && <RunProgress reportId={report.id} startedAt={run.startedAt} phase={phase}
+  const progress = (compact: boolean) => run && <RunProgress reportId={report.id} startedAt={run.startedAt} steps={steps}
+    parameters={Object.keys(run.values).length}
     database={report.connections?.length === 1 ? report.connections[0].label : null} compact={compact}
     context={runContext(report.prompts, run.values)} onCancel={() => cancel.current()} />;
   const results = <div className="rv-output" ref={outputArea}>
@@ -983,7 +615,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
       : error ? <section className="rv-card"><FailedState message={error}
           onRetry={stale ? onReload : runAgain} retryLabel={stale ? "Reload report" : "Try again"} /></section>
       : <section className="rv-card"><IdleState
-          onStart={editing ? undefined : hasParameters && !docked ? () => setEditing(true) : submit} /></section>}
+          onStart={editing ? undefined : hasParameters && !docked ? () => setEditing(true) : () => { submit(); }} /></section>}
   </div>;
 
   if (!docked) return <>
@@ -995,6 +627,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
           </div>
           <footer className="rv-actions">
             <button type="button" className="rv-link rv-reset" onClick={reset}><RotateCcw size={14} /> Reset</button>
+            {saveLink}
             {problems}
             <div className="rv-action-buttons">
               <button type="button" className="button" onClick={() => setEditing(false)}>Cancel</button>
@@ -1004,6 +637,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
         </fieldset>
       </form>
     </Modal>}
+    {setDialogs}
     {results}
   </>;
 
@@ -1019,6 +653,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
           <div className="rv-panel-body">{fields}</div>
           <footer className="rv-panel-foot">
             {problems}
+            {saveLink}
             <div className="rv-action-buttons">
               <button type="button" className="button rv-reset" onClick={reset}><RotateCcw size={15} /> Reset</button>
               <button type="submit" className="button primary rv-run">
@@ -1028,6 +663,7 @@ function ReportRunner({ report, onActivity, onReload, onBack, backLabel, inline 
         </fieldset>
       </form>
     </aside>
+    {setDialogs}
     {results}
   </div>;
 }
@@ -1039,11 +675,16 @@ export function CrystalReports({ reportId, returnLabel, onClose, onActivity, emb
   /** Shown as one of several reports: no back link of its own (the page around it has one). */
   embedded?: boolean;
 } & Omit<BatchOptions, "inline">) {
-  const { repository } = useHub();
+  const { repository, audience } = useHub();
   const [detail, setDetail] = useState<Detail>();
   const [summary, setSummary] = useState<Report>();
-  const [error, setError] = useState("");
+  const [failed, setFailed] = useState<LoadFailure & { reportId: string; text: string }>();
+  const [opening, setOpening] = useState(true);
   const [retry, setRetry] = useState(0);
+  // Only opening the report is tried again by itself; running it is always the person's choice.
+  useAutoRetry(failed?.reportId === reportId ? failed : undefined, () => setRetry(value => value + 1));
+  const error = failed?.reportId === reportId ? failed.text : "";
+  const [showDetails, setShowDetails] = useState(false);
   const refresh = useRef(onActivity);
   refresh.current = onActivity;
   const view = useRef<{ reportId: string; id: string } | null>(null);
@@ -1054,10 +695,11 @@ export function CrystalReports({ reportId, returnLabel, onClose, onActivity, emb
   }, [repository, reportId]);
   useEffect(() => {
     const controller = new AbortController();
-    setError("");
+    setOpening(true);
     setDetail(undefined);
     const route = `reports/${encodeURIComponent(reportId)}`;
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    // The detail read sets its own per-attempt timeout and retries a brief outage; this bounds the whole load.
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45000)]);
     if (view.current?.reportId !== reportId) view.current = { reportId, id: crypto.randomUUID() };
     const interactionId = view.current.id;
     void workspaceRequest<Detail>(route, { signal }).then(async body => {
@@ -1067,17 +709,19 @@ export function CrystalReports({ reportId, returnLabel, onClose, onActivity, emb
         signal, method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-TOKEN": token },
         body: JSON.stringify({ interactionId }),
       });
-      if (!response.ok) throw new Error();
+      if (!response.ok) throw ApiError.from(response);
       signal.throwIfAborted();
+      setFailed(undefined);
       setDetail(body);
       refresh.current();
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
-      setError(signal.aborted ? "The report took too long to load."
-        : failure instanceof ApiError && [403, 404].includes(failure.status)
-          ? "This report is unavailable or you do not have access."
-          : "Unable to open the report. Check your connection and try again.");
-    });
+      const text = failure instanceof ApiError && [403, 404].includes(failure.status)
+        ? "This report is unavailable or you do not have access."
+        : signal.aborted ? "The report took too long to load. Check your internet connection and try again."
+          : failureMessage(failure, "Unable to open the report. Check your connection and try again.");
+      setFailed(previous => ({ ...loadFailure(failure, previous?.reportId === reportId ? previous.count : 0), reportId, text }));
+    }).finally(() => { if (!controller.signal.aborted) setOpening(false); });
     return () => controller.abort();
   }, [reportId, retry]);
 
@@ -1106,13 +750,22 @@ export function CrystalReports({ reportId, returnLabel, onClose, onActivity, emb
             <h1>{name ?? <><span className="sr-only">Loading report…</span><Skeleton width={260} height={26} radius={6} /></>}</h1>
             {loaded && (loaded.setupRequired
               ? <span className="status-pill status-needs-login">{loaded.canConfigure ? "Setup required" : "Not available yet"}</span>
-              : <span className="status-pill status-ready">Ready to run</span>)}
+              : !audience?.restricted && <span className="status-pill status-ready">Ready to run</span>)}
           </div>
         </div>
+        {loaded?.canConfigure && !embedded && <button type="button" className="button rv-details-button"
+          onClick={() => setShowDetails(true)}><Info size={15} aria-hidden="true" /> Report details</button>}
       </div>
     </header>
+    {showDetails && loaded && <ReportDetails reportId={loaded.id} onClose={() => setShowDetails(false)}
+      onRenamed={renamed => {
+        setDetail(current => current && { ...current, name: renamed });
+        setSummary(current => current && { ...current, name: renamed });
+        refresh.current();
+      }} />}
     <div className="rv-body">
-      {error ? <section className="rv-card"><ErrorState text={error} retry={() => setRetry(value => value + 1)} /></section>
+      {error ? <section className="rv-card"><ErrorState text={error} retry={() => setRetry(value => value + 1)}
+        retryAt={failed?.retryAt} retrying={opening} /></section>
         : loaded
           ? <ReportRunner key={`${loaded.id}:${loaded.version}:${loaded.setupRequired}`} report={loaded} onActivity={onActivity}
               onReload={() => setRetry(value => value + 1)} onBack={onClose} backLabel={returnLabel}

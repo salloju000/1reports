@@ -1,5 +1,8 @@
 import type { Activity, ActivityKind, CategorySummary, Report } from "../types";
 import { apiRequest, ApiError, csrfToken } from "./api";
+import { isRetryableRead, isTransient, withRetry } from "./network";
+import { isWorkspace, loadWorkspace, saveWorkspace, setFreshness, type SavedWorkspace } from "./workspaceCache";
+import { queueFavorite, settleFavorite, withPendingFavorites } from "./pendingChanges";
 import { recentReports } from "./activity";
 import { filterCatalog } from "./catalog";
 import type { ReportRepository } from "./contracts";
@@ -12,21 +15,93 @@ type Workspace = {
   activity: { reportId: string; interactionId: string; kind: ActivityKind; at: string }[];
 };
 
+/** A workspace request; a read is retried when the network or the server is briefly unavailable. */
 export async function workspaceRequest<T>(route: string, options: RequestInit = {}): Promise<T> {
+  const send = async (signal: AbortSignal) => {
+    const response = await apiRequest(route, { ...options, signal });
+    if (!response.ok) throw ApiError.from(response);
+    return response.json() as Promise<T>;
+  };
+  if (!options.method || options.method.toUpperCase() === "GET") return withRetry(send, options.signal ?? undefined);
   const timer = AbortSignal.timeout(15000);
-  const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
-  const response = await apiRequest(route, { ...options, signal });
-  if (!response.ok) throw new ApiError(response.status);
-  return response.json();
+  return send(options.signal ? AbortSignal.any([options.signal, timer]) : timer);
 }
 
-export function createLiveRepository(): ReportRepository {
+/** Marks a report as a favorite or not; sends the final state, so repeating it is harmless. */
+export async function sendFavorite(id: string, favorite: boolean) {
+  const signal = AbortSignal.timeout(15000);
+  const token = await csrfToken(signal);
+  const result = await workspaceRequest<{ favorite: boolean }>(`workspace/favorites/${id}`, {
+    method: "PUT", signal,
+    headers: { "Content-Type": "application/json", "X-CSRF-TOKEN": token },
+    body: JSON.stringify({ favorite }),
+  });
+  return result.favorite;
+}
+
+/** Fired when a workspace shown from the saved copy has been replaced by the server's current one. */
+export const workspaceRefreshed = "hub-workspace-refreshed";
+
+/**
+ * Reads the signed-in person's workspace from the server. With an `owner`, the copy saved on the last visit is
+ * shown at once while the first read is in flight (the page then updates itself), and a connection that drops or a
+ * server that fails later falls back to that copy instead of an error.
+ */
+export function createLiveRepository(owner?: string): ReportRepository {
   let pending: Promise<Workspace> | undefined;
-  function read() {
+  // The saved copy stands in until the first answer from the server.
+  let starting = owner ? loadWorkspace(owner) : undefined;
+  // The last answer, for a browser that can't keep a saved copy (storage blocked or full).
+  let last: { data: SavedWorkspace; savedAt: string } | undefined;
+  // The answer that replaced the saved copy, reused by the reads the refresh sets off.
+  let refreshed: { data: Workspace; until: number } | undefined;
+  // Answers that are the saved copy standing in for a failed read: never reused as current.
+  const fallbacks = new WeakSet<Workspace>();
+
+  function request() {
     if (!pending) {
-      pending = workspaceRequest<Workspace>("workspace").finally(() => { pending = undefined; });
+      pending = workspaceRequest<Workspace>("workspace").then(data => {
+        // Said here, or it would surface later as a failure that looks like a lost connection.
+        if (!isWorkspace(data)) throw new Error("Invalid workspace response.");
+        if (owner) saveWorkspace(owner, data);
+        last = { data, savedAt: new Date().toISOString() };
+        setFreshness({ state: "live" });
+        return data;
+      }, (failure: unknown) => {
+        // Before anything reads again: the saved copy has had its turn as the first answer.
+        starting = undefined;
+        const saved = owner && isRetryableRead(failure) ? loadWorkspace(owner) ?? last : undefined;
+        if (!saved) throw failure;
+        setFreshness({ state: "saved", savedAt: saved.savedAt, refreshing: false });
+        const data = saved.data as Workspace;
+        fallbacks.add(data);
+        return data;
+      }).finally(() => { pending = undefined; });
     }
     return pending;
+  }
+  /** Shows an answer that replaces the saved copy on screen; false if it is itself the saved copy. */
+  function announce(data: Workspace) {
+    if (fallbacks.has(data)) return false;
+    refreshed = { data, until: Date.now() + 1500 };
+    window.dispatchEvent(new Event(workspaceRefreshed));
+    return true;
+  }
+  function read() {
+    if (refreshed && Date.now() < refreshed.until) return Promise.resolve(refreshed.data);
+    if (starting) {
+      const saved = starting.data as Workspace;
+      const first = !pending;
+      // Announced on the first read, not when the repository is made: that happens while a page renders.
+      if (first) setFreshness({ state: "saved", savedAt: starting.savedAt, refreshing: true });
+      const answer = request();
+      if (first) void answer.then(data => {
+        starting = undefined;
+        announce(data);
+      }, () => { starting = undefined; });
+      return Promise.resolve(saved);
+    }
+    return request();
   }
   async function snapshot() {
     const data = await read();
@@ -51,10 +126,14 @@ export function createLiveRepository(): ReportRepository {
     const activity = data.activity.map((event): Activity => ({
       ...event, id: `${event.reportId}/${event.interactionId}/${event.kind}`, source: "server",
     }));
-    return { ...data, reports, activity, categories: [...categories.values()] };
+    return { ...data, favorites: withPendingFavorites(owner, data.favorites), reports, activity,
+      categories: [...categories.values()] };
   }
   return {
     ...emptyRepository,
+    async refresh() {
+      return announce(await request());
+    },
     async getReports(query, ids) {
       const data = await snapshot();
       return filterCatalog(
@@ -99,18 +178,20 @@ export function createLiveRepository(): ReportRepository {
       }));
     },
     async getFavorites() {
-      return (await read()).favorites;
+      return (await snapshot()).favorites;
     },
     async toggleFavorite(id) {
-      const favorite = !(await read()).favorites.includes(id);
-      const signal = AbortSignal.timeout(15000);
-      const token = await csrfToken(signal);
-      const result = await workspaceRequest<{ favorite: boolean }>(`workspace/favorites/${id}`, {
-        method: "PUT", signal,
-        headers: { "Content-Type": "application/json", "X-CSRF-TOKEN": token },
-        body: JSON.stringify({ favorite }),
-      });
-      return result.favorite;
+      const favorite = !(await snapshot()).favorites.includes(id);
+      refreshed = undefined;
+      try {
+        await sendFavorite(id, favorite);
+        if (owner) settleFavorite(owner, id);
+      } catch (failure) {
+        // No connection: keep the choice on this device and send it when the connection returns.
+        if (!owner || !isTransient(failure)) throw failure;
+        queueFavorite(owner, id, favorite);
+      }
+      return favorite;
     },
   };
 }

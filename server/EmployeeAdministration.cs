@@ -65,7 +65,7 @@ internal static class EmployeeAdministration
 
     internal static string ResolveReportRole(IConfiguration configuration, string requested)
     {
-        if (string.Equals(requested, "Administrator", StringComparison.OrdinalIgnoreCase))
+        if (HubRole.Administration.Any(role => string.Equals(requested, role.Name, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Administrator assignment requires the dedicated administration procedure.");
         var matches = configuration.GetSection("Crystal:Roots").GetChildren()
             .SelectMany(root => root.GetSection("Roles").Get<string[]>() ?? [])

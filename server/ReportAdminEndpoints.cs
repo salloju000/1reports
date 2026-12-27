@@ -16,7 +16,7 @@ internal static class ReportAdminEndpoints
     internal static void MapReportAdministration(this WebApplication app)
     {
         var admin = app.MapGroup("/api/admin")
-            .RequireAuthorization(policy => policy.RequireRole("Administrator").RequireClaim(ClaimTypes.NameIdentifier));
+            .RequireAuthorization(AdminAccess.Administer);
         admin.MapGet("/report-databases", ListDatabasesAsync);
         admin.MapPut("/report-databases/{id}", SaveLoginAsync).RequireRateLimiting("sql-check");
         admin.MapDelete("/report-databases/{id}", RemoveLoginAsync);
@@ -69,7 +69,7 @@ internal static class ReportAdminEndpoints
     /// <summary>Tests a database login against a report that uses that database, then saves it encrypted.</summary>
     private static async Task<IResult> SaveLoginAsync(string id, LoginRequest request, HttpContext context,
         IAntiforgery antiforgery, ICrystalReportCatalog catalog, IReportCredentialStore store, IConfiguration configuration,
-        CancellationToken cancellation)
+        HubIdentityDb db, CancellationToken cancellation)
     {
         if (!context.Request.IsHttps) return Problem(400, "https-required", "Open 1Reports over HTTPS to save database logins.");
         if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
@@ -103,14 +103,30 @@ internal static class ReportAdminEndpoints
         if (await catalog.VerifyAsync(template, connection, credential, subject, cancellation) is { } failure)
             return failure;
         await store.SaveAsync(connection, login, password, subject, cancellation);
+        await RecordAsync(db, context, AuditKind.DatabaseLoginSaved, new AuditTarget("database", connection.Id, connection.Label),
+            $"Login: {login}");
         return Results.Ok(new { connection.Id, connection.Label, status = "saved", login });
     }
 
     private static async Task<IResult> RemoveLoginAsync(string id, HttpContext context, IAntiforgery antiforgery,
-        IReportCredentialStore store, CancellationToken cancellation)
+        IReportCredentialStore store, HubIdentityDb db, CancellationToken cancellation)
     {
         if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
-        return await store.DeleteAsync(id, cancellation) ? Results.NoContent() : Results.NotFound();
+        var saved = (await store.ListAsync(cancellation)).FirstOrDefault(row => row.ConnectionId == id);
+        if (!await store.DeleteAsync(id, cancellation)) return Results.NotFound();
+        await RecordAsync(db, context, AuditKind.DatabaseLoginRemoved, new AuditTarget("database", id, saved?.Database),
+            saved is null ? null : $"Login: {saved.Login}");
+        return Results.NoContent();
+    }
+
+    /// <summary>
+    /// Records a change made outside this request's database context (a file, or the credential store's own save),
+    /// straight after it. Not cancelled with the request: the change has already happened.
+    /// </summary>
+    private static async Task RecordAsync(HubIdentityDb db, HttpContext context, string kind, AuditTarget target, string? detail)
+    {
+        await db.AuditAsync(context, kind, target, detail);
+        await db.SaveChangesAsync(CancellationToken.None);
     }
 
     private sealed record UploadMeta(string FileName, string Folder, CrystalDataSource[] DataSources, int Prompts,
@@ -203,7 +219,8 @@ internal static class ReportAdminEndpoints
 
     /// <summary>Publishes a staged upload once every database it uses can sign in.</summary>
     private static async Task<IResult> PublishAsync(string token, PublishRequest request, HttpContext context,
-        IAntiforgery antiforgery, ICrystalReportCatalog catalog, IConfiguration configuration, CancellationToken cancellation)
+        IAntiforgery antiforgery, ICrystalReportCatalog catalog, IConfiguration configuration, HubIdentityDb db,
+        CancellationToken cancellation)
     {
         if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
         if (await Staged(configuration, token, cancellation) is not { } upload) return Results.NotFound();
@@ -221,11 +238,14 @@ internal static class ReportAdminEndpoints
             return Problem(409, "report-exists", "A report with this file name already exists. Choose to replace it.");
         // Copy beside the target first so the catalog never reads a half-written template.
         var partial = target + ".uploading";
+        var replaced = File.Exists(target);
         File.Copy(upload.File, partial, overwrite: true);
         File.Move(partial, target, overwrite: true);
         File.Delete(upload.File);
         File.Delete(Path.ChangeExtension(upload.File, ".json"));
         catalog.Rescan();
+        await RecordAsync(db, context, AuditKind.ReportPublished, new AuditTarget("report", null, upload.Meta.FileName),
+            $"{(replaced ? "Replaced" : "Added")} in {root.Category}");
         return Results.Ok(new { upload.Meta.FileName, folder = root.Key, root.Category });
     }
 

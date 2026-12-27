@@ -59,10 +59,11 @@ internal static class AccountEndpoints
 
     /// <summary>
     /// Changes the person's own password after checking the current one. This session stays signed in;
-    /// every other session ends within a minute, when its security stamp is next checked.
+    /// every other session ends at once.
     /// </summary>
     private static async Task<IResult> ChangePasswordAsync(PasswordRequest request, HttpContext context,
-        IAntiforgery antiforgery, UserManager<IdentityUser> users, SignInManager<IdentityUser> signIn)
+        IAntiforgery antiforgery, UserManager<IdentityUser> users, SignInManager<IdentityUser> signIn, HubIdentityDb db,
+        HubSessions sessions)
     {
         if (!context.Request.IsHttps || !await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
         var errors = new Dictionary<string, string[]>();
@@ -76,6 +77,7 @@ internal static class AccountEndpoints
 
         var account = await users.GetUserAsync(context.User);
         if (account is null) return Results.Unauthorized();
+        await using var transaction = await db.Database.BeginTransactionAsync();
         var result = await users.ChangePasswordAsync(account, request.CurrentPassword!, request.NewPassword!);
         if (!result.Succeeded)
         {
@@ -85,6 +87,13 @@ internal static class AccountEndpoints
                     ? ["Your current password is incorrect."]
                     : group.Select(error => error.Description).ToArray()));
         }
+        var ended = await sessions.EndAllAsync(db, account.Id, SessionEnd.PasswordChanged, account.Id,
+            CancellationToken.None, except: HubSessions.Current(context));
+        await db.AuditAsync(context, AuditKind.PasswordChanged,
+            HubAudit.Person(account.Id, await HubAudit.NameAsync(db, account.Id)));
+        await db.SaveChangesAsync();
+        await transaction.CommitAsync();
+        sessions.Refuse(ended);
         await signIn.RefreshSignInAsync(account);
         return Results.NoContent();
     }

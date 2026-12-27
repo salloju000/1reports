@@ -314,8 +314,9 @@ public sealed class SqlAuthorizationTests
             StoredCredential credential, string subject, CancellationToken cancellation) =>
             catalog.VerifyAsync(template, connection, credential, subject, cancellation);
         public Task<Microsoft.AspNetCore.Http.IResult> RenderAsync(
-            CrystalEntry entry, CrystalRequest request, string subject, CancellationToken cancellation) =>
-            catalog.RenderAsync(entry, request, subject, cancellation);
+            CrystalEntry entry, CrystalRequest request, string subject, CancellationToken cancellation,
+            Func<RenderStep, Task>? onStep = null) =>
+            catalog.RenderAsync(entry, request, subject, cancellation, onStep);
         public Task<string[]> NeedsSetupAsync(CrystalBinding[] connections, CancellationToken cancellation) =>
             catalog.NeedsSetupAsync(connections, cancellation);
     }

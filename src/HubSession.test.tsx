@@ -80,6 +80,38 @@ it("revalidates the session on focus and clears an expired account", async () =>
   expect(screen.queryByText(admin.email)).not.toBeInTheDocument();
 });
 
+it("says an administrator ended the session, and keeps nothing of the account in this browser", async () => {
+  let ended = false;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/auth/me")) return ended
+      ? new Response(null, { status: 401, headers: { "X-Hub-Session-Ended": "administrator" } }) : Response.json(admin);
+    return workspace();
+  }));
+  render(<HubSession />);
+  await screen.findByRole("button", { name: "Sign out" });
+  await waitFor(() => expect(Object.keys(localStorage).some(key => /workspace/i.test(key))).toBe(true));
+  ended = true;
+  await waitFor(() => {
+    fireEvent.focus(window);
+    expect(screen.getByRole("alert")).toHaveTextContent("An administrator signed you out");
+  });
+  expect(screen.getByRole("button", { name: "Sign in" })).toBeVisible();
+  expect(Object.keys(localStorage).filter(key => /workspace/i.test(key))).toEqual([]);
+});
+
+it("gives the reason when the app is opened after the session was ended, and none on an ordinary visit", async () => {
+  let reason: string | null = "password-changed";
+  vi.stubGlobal("fetch", vi.fn(async () =>
+    new Response(null, { status: 401, headers: reason ? { "X-Hub-Session-Ended": reason } : {} })));
+  const { unmount } = render(<HubSession />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Your password was changed");
+  unmount();
+  reason = null;
+  render(<HubSession />);
+  await screen.findByRole("button", { name: "Sign in" });
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("removes administrator controls when session revalidation reports a role change", async () => {
   let account = admin;
   vi.stubGlobal("fetch", vi.fn(async (url: string) =>
@@ -217,4 +249,47 @@ it("shows and hides the password on the login screen", async () => {
   expect(password).toHaveFocus();
   fireEvent.click(screen.getByRole("button", { name: "Hide password" }));
   expect(password).toHaveAttribute("type", "password");
+});
+
+it("tells someone with the right password until when their account is suspended", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/auth/csrf")) return Response.json({ token: "token" });
+    if (url.endsWith("/auth/login"))
+      return Response.json({ code: "suspended", until: new Date(2027, 0, 4).toISOString() }, { status: 403 });
+    return empty(401);
+  }));
+  render(<HubSession />);
+  fireEvent.change(await screen.findByLabelText("Email or username"), { target: { value: admin.email } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: "example-password" } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Your account is suspended until 4 January 2027. Contact your administrator.");
+});
+
+it("keeps nothing of a suspended account in this browser", async () => {
+  let ended = false;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/auth/me") ? ended
+    ? new Response(null, { status: 401, headers: { "X-Hub-Session-Ended": "suspended" } }) : Response.json(admin) : workspace()));
+  render(<HubSession />);
+  await screen.findByRole("button", { name: "Sign out" });
+  await waitFor(() => expect(Object.keys(localStorage).some(key => /workspace/i.test(key))).toBe(true));
+  ended = true;
+  await waitFor(() => {
+    fireEvent.focus(window);
+    expect(screen.getByRole("alert")).toHaveTextContent("Your account has been suspended");
+  });
+  expect(Object.keys(localStorage).filter(key => /workspace/i.test(key))).toEqual([]);
+});
+
+it("follows the account's permissions, and picks up a change to them while open", async () => {
+  let account = { ...admin, roles: ["Auditor"], role: "auditor", permissions: ["view"], restricted: false };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+    url.endsWith("/auth/me") ? Response.json(account) : url.endsWith("/workspace") ? workspace() : empty(404)));
+  render(<HubSession />);
+  expect(await screen.findByRole("link", { name: "Dashboard" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "SQL Server connection" })).not.toBeInTheDocument();
+  account = { ...account, permissions: [] };
+  await waitFor(() => {
+    fireEvent.focus(window);
+    expect(screen.queryByRole("link", { name: "Dashboard" })).not.toBeInTheDocument();
+  });
 });

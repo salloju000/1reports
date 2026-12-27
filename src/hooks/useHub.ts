@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { normalizeQuery } from "../services/catalog";
 import { mayLeaveTo } from "../services/operations";
+import { failureMessage } from "../services/network";
+import { loadFailure, useAutoRetry, type LoadFailure } from "./useAutoRetry";
 
 /**
  * Back/Forward and typed addresses can't be disabled like a button, so while an operation that would be
@@ -50,36 +52,51 @@ export function useRoute() {
   }, []);
   return route;
 }
+/**
+ * Loads what a screen shows. A read that fails is tried again by itself (see useAutoRetry), and its error stays
+ * up, with `loading` true, until an attempt succeeds. With `keepPrevious`, the last result stays available while
+ * the next one loads and when it fails.
+ */
 export function useAsync<T>(load: () => Promise<T>, deps: unknown[], keepPrevious = false) {
-  const [retry, setRetry] = useState(0);
-  const token = useMemo(() => ({}), [...deps, retry]);
+  const [attempt, setAttempt] = useState(0);
+  // `query` changes with what is asked for; `token` also with each attempt at it.
+  const query = useMemo(() => ({}), deps);
+  const token = useMemo(() => ({}), [query, attempt]);
   const [snapshot, setSnapshot] = useState<{
+    query: object;
     token: object;
     data?: T;
-    error: string;
-  }>({ token: {}, error: "" });
+    failure?: LoadFailure;
+  }>({ query: {}, token: {} });
   useEffect(() => {
     let active = true;
     Promise.resolve()
       .then(load)
       .then((data) => {
-        if (active) setSnapshot({ token, data, error: "" });
+        if (active) setSnapshot({ query, token, data });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (active)
-          setSnapshot({
+          setSnapshot((previous) => ({
+            query,
             token,
-            error: "Unable to load this view. Please try again.",
-          });
+            data: keepPrevious || previous.query === query ? previous.data : undefined,
+            failure: loadFailure(error, previous.query === query ? previous.failure?.count : 0),
+          }));
       });
     return () => {
       active = false;
     };
   }, [token]);
+  const retry = () => setAttempt((x) => x + 1);
+  const failure = snapshot.query === query ? snapshot.failure : undefined;
+  useAutoRetry(failure, retry);
   return {
-    data: snapshot.token === token || keepPrevious ? snapshot.data : undefined,
-    error: snapshot.token === token ? snapshot.error : "",
+    data: snapshot.query === query || keepPrevious ? snapshot.data : undefined,
+    error: failure ? failureMessage(failure.error, "Unable to load this view. Please try again.") : "",
+    failure: failure?.error,
+    retryAt: failure?.retryAt,
     loading: snapshot.token !== token,
-    retry: () => setRetry((x) => x + 1),
+    retry,
   };
 }

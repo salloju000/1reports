@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Http.HttpResults;
 
 internal sealed record CrystalPrompt(string Name, string Label, string Kind, bool Optional,
     bool Multiple, bool Range, string[] Choices, bool Dynamic = false);
@@ -32,6 +33,8 @@ internal interface ICrystalReportCatalog
 {
     CrystalEntry[] Entries { get; }
     bool Ready { get; }
+    /// <summary>When the report folders were last read; null until they have been, or when a stand-in has no folders.</summary>
+    DateTimeOffset? ScannedAt => null;
     IResult OperatorStatus();
     CrystalRoot[] Roots();
     CrystalBinding[] Bind(CrystalDataSource[] sources);
@@ -40,7 +43,12 @@ internal interface ICrystalReportCatalog
     /// <summary>Signs in to one data source of a template; null when the database accepts the login.</summary>
     Task<IResult?> VerifyAsync(byte[] template, CrystalBinding connection, StoredCredential credential,
         string subject, CancellationToken cancellation);
-    Task<IResult> RenderAsync(CrystalEntry entry, CrystalRequest request, string subject, CancellationToken cancellation);
+    /// <summary>
+    /// Runs a report. <paramref name="onStep"/>, when given, hears each step as it finishes: "checked" (the
+    /// request is valid and the run has started), then the worker's "opened", "connected" and "formatted".
+    /// </summary>
+    Task<IResult> RenderAsync(CrystalEntry entry, CrystalRequest request, string subject, CancellationToken cancellation,
+        Func<RenderStep, Task>? onStep = null);
     /// <summary>The ids of connections that cannot sign in yet (unusable, or no saved login).</summary>
     Task<string[]> NeedsSetupAsync(CrystalBinding[] connections, CancellationToken cancellation);
 }
@@ -61,6 +69,7 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
 
     public CrystalEntry[] Entries => Volatile.Read(ref snapshot).Entries;
     public bool Ready => Volatile.Read(ref snapshot).Ready;
+    public DateTimeOffset? ScannedAt => Volatile.Read(ref snapshot).ScannedAt;
     public IResult OperatorStatus()
     {
         var current = Volatile.Read(ref snapshot);
@@ -381,7 +390,7 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
     }
 
     public async Task<IResult> RenderAsync(CrystalEntry entry, CrystalRequest request, string subject,
-        CancellationToken cancellation)
+        CancellationToken cancellation, Func<RenderStep, Task>? onStep = null)
     {
         if (request.Version != entry.Version) return Results.Conflict();
         if (request.InteractionId == Guid.Empty) return Results.BadRequest();
@@ -397,8 +406,9 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
         try
         {
             if (CurrentTemplate(entry) is not { } bytes) return Results.Conflict();
+            if (onStep is not null) await onStep(new RenderStep("checked"));
             var output = await InvokeAsync("render", bytes, request.Values,
-                WorkerProfiles(entry.Connections, saved), cancellation, request.Output, RenderTimeout(configuration));
+                WorkerProfiles(entry.Connections, saved), cancellation, request.Output, RenderTimeout(configuration), onStep);
             if (request.Output == "pdf")
             {
                 if (!output.AsSpan().StartsWith("%PDF-"u8)) throw new InvalidDataException("Invalid Crystal PDF.");
@@ -450,7 +460,12 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
             : error is InvalidDataException { Message: OutdatedWorker } ? "rebuild and redeploy the Crystal worker"
             : error.GetType().Name;
 
-    internal static Dictionary<string, string[]> ValidateValues(CrystalPrompt[] prompts, Dictionary<string, JsonElement>? values)
+    /// <summary>
+    /// What is wrong with the values for a report's parameters, by parameter. With <paramref name="moving"/>, as for a
+    /// saved set, a date may also be a marker for one that moves (see <see cref="MovingDate"/>).
+    /// </summary>
+    internal static Dictionary<string, string[]> ValidateValues(CrystalPrompt[] prompts, Dictionary<string, JsonElement>? values,
+        bool moving = false)
     {
         var errors = new Dictionary<string, string[]>();
         if (values is null)
@@ -469,8 +484,8 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
             }
             var valid = prompt.Multiple
                 ? value.ValueKind == JsonValueKind.Array && value.GetArrayLength() is > 0 and <= 100
-                    && value.EnumerateArray().All(item => ValidItem(prompt, item))
-                : ValidItem(prompt, value);
+                    && value.EnumerateArray().All(item => ValidItem(prompt, item, moving))
+                : ValidItem(prompt, value, moving);
             if (!valid) errors[prompt.Name] = [prompt.Range
                 ? "Enter both endpoints in ascending order using valid values."
                 : "Enter a valid value."];
@@ -478,13 +493,15 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
         return errors;
     }
 
-    private static bool ValidItem(CrystalPrompt prompt, JsonElement value)
+    private static bool ValidItem(CrystalPrompt prompt, JsonElement value, bool moving)
     {
-        if (!prompt.Range) return ValidScalar(prompt, value);
+        bool Marker(JsonElement item) => moving && item.ValueKind == JsonValueKind.String && MovingDate.Fits(prompt.Kind, item.GetString()!);
+        if (!prompt.Range) return Marker(value) || ValidScalar(prompt, value);
         return value.ValueKind == JsonValueKind.Object && value.EnumerateObject().Count() == 2
             && value.TryGetProperty("start", out var start) && value.TryGetProperty("end", out var end)
-            && ValidScalar(prompt, start) && ValidScalar(prompt, end)
-            && Ordered(prompt.Kind, start.GetString()!, end.GetString()!);
+            && (Marker(start) || ValidScalar(prompt, start)) && (Marker(end) || ValidScalar(prompt, end))
+            // Which of two dates comes first can depend on the day once one of them moves, so that is left to the run.
+            && (Marker(start) || Marker(end) || Ordered(prompt.Kind, start.GetString()!, end.GetString()!));
     }
 
     private static bool Ordered(string kind, string start, string end)
@@ -581,7 +598,7 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
 
     private async Task<byte[]> InvokeAsync(string operation, byte[] template,
         Dictionary<string, JsonElement>? values, WorkerProfile[] profiles, CancellationToken cancellation,
-        string? format = null, TimeSpan? limit = null)
+        string? format = null, TimeSpan? limit = null, Func<RenderStep, Task>? onStep = null)
     {
         var executable = configuration["Crystal:WorkerPath"];
         if (string.IsNullOrEmpty(executable) || !Path.IsPathFullyQualified(executable))
@@ -623,7 +640,7 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
             process.Start();
             try
             {
-                var diagnostics = ReadDiagnosticsAsync(process.StandardError, token);
+                var diagnostics = ReadDiagnosticsAsync(process.StandardError, onStep, token);
                 var input = JsonSerializer.Serialize(new
                 {
                     operation,
@@ -670,20 +687,43 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
         }
     }
 
-    private static async Task<(int Lines, string? ErrorCode)> ReadDiagnosticsAsync(StreamReader reader, CancellationToken token)
+    /// <summary>The prefix of the worker's step lines on standard error (see the worker's Step).</summary>
+    internal const string StepPrefix = "@1r:step:";
+
+    /// <summary>
+    /// Reads the worker's standard error: its step lines go to <paramref name="onStep"/> as they arrive; every
+    /// other line is a diagnostic, counted and searched for an HRESULT for the log.
+    /// </summary>
+    private static async Task<(int Lines, string? ErrorCode)> ReadDiagnosticsAsync(StreamReader reader,
+        Func<RenderStep, Task>? onStep, CancellationToken token)
     {
-        var buffer = new char[1024];
         var captured = new StringBuilder();
-        int count, lines = 0;
-        while ((count = await reader.ReadAsync(buffer, token)) != 0)
+        int lines = 0;
+        while (await reader.ReadLineAsync(token) is { } line)
         {
-            foreach (var character in buffer.AsSpan(0, count))
-                if (character == '\n') lines++;
+            if (line.StartsWith(StepPrefix, StringComparison.Ordinal))
+            {
+                if (onStep is not null && ParseStep(line[StepPrefix.Length..]) is { } step) await onStep(step);
+                continue;
+            }
+            lines++;
             if (captured.Length < 4096)
-                captured.Append(buffer, 0, Math.Min(count, 4096 - captured.Length));
+                captured.Append(line, 0, Math.Min(line.Length, 4096 - captured.Length)).Append('\n');
         }
         var match = System.Text.RegularExpressions.Regex.Match(captured.ToString(), @"\(0x([0-9A-F]{8})\)");
         return (lines, match.Success ? match.Groups[1].Value : null);
+    }
+
+    /// <summary>"opened", "connected", "formatted" or "formatted:12" → the step; anything else → null.</summary>
+    internal static RenderStep? ParseStep(string text)
+    {
+        var parts = text.Split(':');
+        if (parts.Length > 2 || parts[0] is not ("opened" or "connected" or "formatted")) return null;
+        if (parts.Length == 1) return new RenderStep(parts[0]);
+        return parts[0] == "formatted" && int.TryParse(parts[1], System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out var pages) && pages is > 0 and <= 1_000_000
+            ? new RenderStep(parts[0], pages)
+            : new RenderStep(parts[0]);
     }
 
     private sealed class CrystalWorkerException(int exitCode, int diagnosticLines, string? errorCode) : Exception
@@ -691,6 +731,104 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
         internal int ExitCode { get; } = exitCode;
         internal int DiagnosticLines { get; } = diagnosticLines;
         internal string? ErrorCode { get; } = errorCode;
+    }
+}
+
+/// <summary>A step of a report run that has finished, with the page count once the pages are laid out.</summary>
+internal sealed record RenderStep(string Name, int? Pages = null);
+
+/// <summary>
+/// A report run's response when the browser asks for its steps (Accept: application/x-ndjson): one JSON line
+/// per finished step, {"type":"step","step":"connected","elapsed":812}, written the moment it happens, then
+/// either {"type":"file","contentType":"application/pdf","length":N,"elapsed":...} followed by exactly N bytes
+/// of the file, or {"type":"error","status":502,"code":...,"detail":...} when the run fails after it started.
+/// Elapsed times are milliseconds since the server received the request.
+/// </summary>
+internal sealed class RenderStream(HttpContext context)
+{
+    internal const string ContentType = "application/x-ndjson";
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
+    private readonly Stopwatch clock = Stopwatch.StartNew();
+    // Steps arrive from the worker's error stream while the run's end is written from the request: one at a time.
+    private readonly SemaphoreSlim gate = new(1, 1);
+    private bool finished;
+
+    /// <summary>Whether anything has been sent: from then on the status is 200 and failures travel as events.</summary>
+    public bool Started { get; private set; }
+
+    internal static bool Wanted(HttpRequest request) =>
+        request.Headers.Accept.Any(value => value?.Contains(ContentType, StringComparison.OrdinalIgnoreCase) == true);
+
+    internal static int? StatusOf(IResult result) => result switch
+    {
+        ProblemHttpResult problem => problem.ProblemDetails.Status ?? problem.StatusCode,
+        IStatusCodeHttpResult status => status.StatusCode,
+        _ => null,
+    };
+
+    public async Task StepAsync(RenderStep step)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (finished) return;
+            await WriteAsync(new { type = "step", step = step.Name, pages = step.Pages, elapsed = Elapsed });
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            // The browser has gone (cancelled or closed): the run itself is stopped by RequestAborted.
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task FinishAsync(IResult result)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            finished = true;
+            if (result is FileContentHttpResult file)
+            {
+                await WriteAsync(new { type = "file", contentType = file.ContentType, length = file.FileContents.Length, elapsed = Elapsed });
+                await context.Response.Body.WriteAsync(file.FileContents, context.RequestAborted);
+                await context.Response.Body.FlushAsync(context.RequestAborted);
+                return;
+            }
+            var problem = (result as ProblemHttpResult)?.ProblemDetails;
+            await WriteAsync(new
+            {
+                type = "error",
+                status = StatusOf(result) ?? 502,
+                code = problem?.Extensions.TryGetValue("code", out var code) == true ? code as string : null,
+                detail = problem?.Detail,
+            });
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+        finally { gate.Release(); }
+    }
+
+    private long Elapsed => clock.ElapsedMilliseconds;
+
+    private async Task WriteAsync(object message)
+    {
+        if (!Started)
+        {
+            Started = true;
+            var response = context.Response;
+            response.StatusCode = StatusCodes.Status200OK;
+            response.ContentType = ContentType;
+            response.Headers.CacheControl = "no-store";
+            // Each line must reach the browser when it is written, not when a buffer fills.
+            context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+            await response.StartAsync(context.RequestAborted);
+        }
+        var line = JsonSerializer.SerializeToUtf8Bytes(message, Json);
+        await context.Response.Body.WriteAsync(line, context.RequestAborted);
+        await context.Response.Body.WriteAsync("\n"u8.ToArray(), context.RequestAborted);
+        await context.Response.Body.FlushAsync(context.RequestAborted);
     }
 }
 
@@ -728,7 +866,7 @@ internal static class CrystalEndpoints
         var reports = app.MapGroup("/api/reports")
             .RequireAuthorization(policy => policy.RequireAuthenticatedUser().RequireClaim(ClaimTypes.NameIdentifier));
         reports.MapGet("/status", (ICrystalReportCatalog catalog) => catalog.OperatorStatus())
-            .RequireAuthorization(policy => policy.RequireRole("Administrator"));
+            .RequireAuthorization(AdminAccess.Administer);
         reports.MapGet("", async (ICrystalReportCatalog catalog, HttpContext context, HubIdentityDb db) =>
             !catalog.Ready ? Unavailable() : Results.Ok((await ReportAccess.VisibleAsync(context, catalog, db, context.RequestAborted))
                 .Select(entry => new { entry.Id, entry.Name, entry.Category, entry.UpdatedAt })));
@@ -740,13 +878,15 @@ internal static class CrystalEndpoints
             // Nobody but an administrator ever enters a database login. When a connection still
             // needs one, people see that the report is not ready; administrators may set it up.
             var pending = (await catalog.NeedsSetupAsync(entry.Connections, context.RequestAborted)).ToHashSet();
-            var administrator = context.User.IsInRole("Administrator");
+            var administrator = ReportAccess.IsAdministrator(context);
             return Results.Ok(new
             {
                 entry.Id, entry.Name, entry.Version,
                 prompts = pending.Count > 0 ? Array.Empty<CrystalPrompt>() : entry.Prompts,
                 setupRequired = pending.Count > 0,
                 canConfigure = administrator,
+                sets = pending.Count > 0 ? [] : await SavedSetEndpoints.ListAsync(context, db, entry.Id, context.RequestAborted),
+                canShare = administrator,
                 // Connection details are for administrators only; others learn just that setup is pending.
                 connections = administrator
                     ? entry.Connections.Select(connection => new
@@ -775,14 +915,42 @@ internal static class CrystalEndpoints
             if (!catalog.Ready) return Unavailable();
             var entry = await ReportAccess.FindAsync(id, context, catalog, db, context.RequestAborted);
             if (entry is null) return Results.NotFound();
+            if (!await ReportAccess.MayRunAsync(context, db, context.RequestAborted))
+                return Results.Problem("An administrator has paused running reports for this account.",
+                    statusCode: StatusCodes.Status403Forbidden,
+                    extensions: new Dictionary<string, object?> { ["code"] = "account-restricted" });
+            // A report run that asks for it hears each step as it finishes, then gets the file, in one response
+            // (see RenderStream). Anything else, the Excel download included, gets the file alone.
+            var stream = request.Output == "pdf" && RenderStream.Wanted(context.Request) ? new RenderStream(context) : null;
+            var started = Stopwatch.GetTimestamp();
             var result = await catalog.RenderAsync(entry, request,
-                context.User.FindFirstValue(ClaimTypes.NameIdentifier)!, context.RequestAborted);
+                context.User.FindFirstValue(ClaimTypes.NameIdentifier)!, context.RequestAborted, stream is null ? null : stream.StepAsync);
             // An Excel download re-exports a run the person already made, so only the report run itself is recorded.
-            if (request.Output == "pdf" &&
-                (result is IFileHttpResult || (result as IStatusCodeHttpResult)?.StatusCode is 502 or 504))
-                await WorkspaceEndpoints.RecordAsync(db, context, id, request.InteractionId ?? Guid.NewGuid(),
-                    result is IFileHttpResult ? "run-completed" : "run-failed");
-            return result;
+            var outcome = request.Output == "pdf" && (result is IFileHttpResult || RenderStream.StatusOf(result) is 502 or 504)
+                ? result is IFileHttpResult ? "run-completed" : "run-failed"
+                : null;
+            var milliseconds = (int)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            var reason = outcome == "run-failed" ? RunFailure.Code(result) : null;
+            // A run refused before it started (invalid values, busy, changed report) answers with its plain status.
+            if (stream is null || !stream.Started)
+            {
+                if (outcome is not null)
+                    await WorkspaceEndpoints.RecordAsync(db, context, id, request.InteractionId ?? Guid.NewGuid(), outcome, milliseconds, reason);
+                return result;
+            }
+            // A streamed run has already answered 200: the person gets their report first, and the activity
+            // record can no longer change the response, so a failure to write it is only logged.
+            await stream.FinishAsync(result);
+            if (outcome is not null)
+            {
+                try { await WorkspaceEndpoints.RecordAsync(db, context, id, request.InteractionId ?? Guid.NewGuid(), outcome, milliseconds, reason); }
+                catch (Exception error) when (!context.RequestAborted.IsCancellationRequested)
+                {
+                    context.RequestServices.GetRequiredService<ILogger<RenderStream>>()
+                        .LogWarning("Could not record the run of {ReportId} ({Reason}).", id, error.GetType().Name);
+                }
+            }
+            return Results.Empty;
         }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxRenderRequestBytes));
     }
 

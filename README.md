@@ -30,9 +30,13 @@ Find a report, fill in its parameters, and get a PDF — with sign-in, departmen
 - **Report catalog** – search, filter and favorite every published Crystal report, grouped by category.
 - **Automatic parameters** – each report's prompts (including subreports, ranges and value lists) are read from the `.rpt` itself; nothing is set up by hand.
 - **PDF output** – runs happen on the server and open in a built-in PDF viewer, with live progress.
+- **Saved parameters** – name a set of parameters and run it with one click; dates such as "yesterday" or "first day of this month" move by themselves, and administrators can share a set with everyone who can open the report.
+- **Scheduled reports** – pick a report and a time, and its PDF is waiting on the Scheduled page every day, week or month, kept for 30 days; the sidebar shows how many are new.
 - **Batch reports** – open up to eight reports side by side and run them all with one click.
-- **People and access** – employee accounts, departments and per-department report collections, managed by administrators.
+- **People and access** – employee accounts, departments and per-department report collections. Four roles: administrators run everything, user managers look after people and departments, auditors read the administration pages without changing anything, and everyone else uses the reports. An account can be suspended until a date, stopped from running reports, or unlocked.
 - **Database sign-in your way** – Windows identity, a stored service login, or a login typed per run; saved logins are encrypted.
+- **Sessions and audit log** – administrators see who is signed in and on what, sign out one device or all of a person's, and can look up sign-ins and every administrative change.
+- **Dashboard, security and alerts** – who uses 1Reports, sign-ins for each day and system health at a glance; failed sign-ins, locked accounts and sign-ins from new places on one page; and a bell for anything that needs a look.
 - **Activity history** – a record of the reports each person opened and ran.
 - **Organization branding** – name and logo set from Settings.
 
@@ -195,6 +199,14 @@ The live server is `WIN-4IIIIVPF045` (IIS site folder `C:\publish\1Reports`, app
    ```
    `200` means the site is up. `https://localhost/1Reports/api/auth/me` should answer `401` (API running, not signed in). Then sign in from a browser.
 
+### Keeping the app running at night
+
+IIS stops an app 20 minutes after its last request, so a scheduled report due at night would only be made when the first person opens the site. `scripts/keep-app-running.ps1` shows the settings; with `-Apply` it turns that off and starts the app with Windows. Run it once on the server, in an **Administrator** PowerShell.
+
+### Keeping history in check
+
+Sessions and audit events are kept until a DBA removes them, because the app itself may only add to the audit log. Schedule `scripts/purge-admin-history.sql` (sessions 90 days, audit log 1 year) and `scripts/purge-report-activity.sql` in SQL Server Agent.
+
 ### Create the first administrator
 
 Only needed once for a new Hub database. On the server, run `scripts/start-admin-bootstrap.ps1` (it asks for the passwords with hidden input and never stores them). Locally you can do the same by setting `HUB_BOOTSTRAP_ADMIN=1`, `HUB_ADMIN_EMAIL` and `HUB_ADMIN_PASSWORD` and starting the API once. After that, add everyone else from **Users** inside the app.
@@ -239,7 +251,7 @@ Security notes:
 - The `sa` login is refused for every connection.
 - Prompted database logins are sent over HTTPS, passed to the worker on standard input and discarded after the run — never logged or stored in the browser. Saved logins are encrypted with ASP.NET Data Protection (keys in `C:\ProgramData\EFIHub\keys`; don't rename or delete this folder or saved logins can't be decrypted).
 - Five failed database sign-ins in five minutes pause further attempts for that person; five wrong account passwords lock the account for 15 minutes.
-- Only two report runs proceed at once.
+- Only two report runs proceed at once. Scheduled reports are made one at a time, so they never take both places.
 
 ---
 

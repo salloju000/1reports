@@ -208,7 +208,7 @@ public sealed class ReportAssignmentTests
         public Task<Microsoft.AspNetCore.Http.IResult?> VerifyAsync(byte[] template, CrystalBinding connection,
             StoredCredential credential, string subject, CancellationToken cancellation) => throw new NotSupportedException();
         public Task<Microsoft.AspNetCore.Http.IResult> RenderAsync(CrystalEntry entry, CrystalRequest request, string subject,
-            CancellationToken cancellation) => throw new NotSupportedException();
+            CancellationToken cancellation, Func<RenderStep, Task>? onStep = null) => throw new NotSupportedException();
         public Task<string[]> NeedsSetupAsync(CrystalBinding[] connections, CancellationToken cancellation) => Task.FromResult(Array.Empty<string>());
 
         private static CrystalEntry Entry(string id, string name, string category) =>

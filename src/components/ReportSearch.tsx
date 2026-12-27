@@ -7,18 +7,19 @@ import { ReportGlyph } from "./ReportGlyph";
 import type { Report } from "../types";
 
 /** Pages where the box searches something other than reports, so report suggestions would be wrong. */
-const otherLists = new Set(["users", "access"]);
+const otherLists = new Set(["users", "access", "sessions", "audit"]);
 const maxSuggestions = 6;
 
 /** Pages whose list the search box filters in place. Anywhere else, submitting a search opens Reports. */
-const listPages = new Set(["reports", "favorites", "users", "access"]);
+const listPages = new Set(["reports", "favorites", "users", "access", "sessions", "audit"]);
 const labels: Record<string, string> = {
   favorites: "Search favorites", users: "Search users", access: "Search available reports",
+  sessions: "Search sessions", audit: "Search the audit log",
 };
 
 /**
  * The workspace's one search box. It lives in the shell, so it is in the same place on every page:
- * - on Reports, Favorites, Users or Report access it filters that list as you type (the term is kept in the URL);
+ * - on Reports, Favorites, Users, Report access, Sessions or Audit log it filters that list as you type (the term is kept in the URL);
  * - anywhere else, Enter opens Reports with the term.
  * "/" focuses it from anywhere; Escape closes the suggestions, then clears it.
  * While typing, matching reports drop down below the box: pick one to open it straight away.
@@ -31,6 +32,8 @@ export function ReportSearch({ page, term, paused = false }: {
   const inList = listPages.has(page);
   const [value, setValue] = useState(inList ? term : "");
   const field = useRef<HTMLInputElement>(null);
+  /** Whether the text was typed here, rather than left over from the page before while the box catches up with the URL. */
+  const typedHere = useRef(false);
   const { repository } = useHub();
   const suggesting = !otherLists.has(page) && !paused;
   const [open, setOpen] = useState(false);
@@ -62,11 +65,14 @@ export function ReportSearch({ page, term, paused = false }: {
   };
 
   // Follow the URL: a new page, a cleared filter or back/forward all change what the box should say.
-  useEffect(() => setValue(inList ? term : ""), [page, term, inList]);
+  useEffect(() => {
+    typedHere.current = false;
+    setValue(inList ? term : "");
+  }, [page, term, inList]);
 
   // Filter the current list as the user types, without adding a history entry per keystroke.
   useEffect(() => {
-    if (!inList || value === term) return;
+    if (!inList || value === term || !typedHere.current) return;
     const timer = setTimeout(() => {
       // If the URL moved on (another page, or the term changed elsewhere), this keystroke is stale.
       const route = readRoute();
@@ -121,7 +127,7 @@ export function ReportSearch({ page, term, paused = false }: {
         aria-controls={suggesting ? listId : undefined}
         aria-activedescendant={showing && active >= 0 ? `${listId}-${active}` : undefined}
         autoComplete="off"
-        onChange={event => { setValue(event.target.value); setOpen(true); }}
+        onChange={event => { typedHere.current = true; setValue(event.target.value); setOpen(true); }}
         onFocus={() => { if (value.trim()) setOpen(true); }}
         onBlur={() => setOpen(false)}
         onKeyDown={event => {

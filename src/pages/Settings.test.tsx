@@ -30,6 +30,8 @@ beforeEach(() => {
       return Response.json({ name: body.name.trim() || null, logo: null });
     }
     if (path.startsWith("admin/")) return Response.json([]);
+    // The sidebar asks this by itself.
+    if (path === "schedules/new") return Response.json({ count: 0 });
     requests.push({ path, method, body });
     if (path === "account/preferences")
       return failPreferences ? new Response(null, { status: 500 }) : new Response(null, { status: 204 });

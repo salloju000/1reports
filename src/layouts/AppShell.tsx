@@ -3,14 +3,19 @@ import {
   Activity as ActivityIcon,
   Bell,
   Building2,
+  CalendarClock,
   ChevronDown,
   FileText,
+  Gauge,
   KeyRound,
   LayoutDashboard,
   Menu,
+  MonitorSmartphone,
   PanelLeftClose,
   PanelLeftOpen,
+  ScrollText,
   Settings,
+  ShieldCheck,
   Star,
   Users,
 } from "lucide-react";
@@ -20,6 +25,8 @@ import { Brand, productName } from "../components/Brand";
 import { ReportSearch } from "../components/ReportSearch";
 import { logoUrl, type Organization } from "../services/organization";
 import { useBlockingOperation } from "../services/operations";
+import { useNewReports } from "../services/schedules";
+import { alertLink, alertTimes, alertTitle, useAlerts } from "../services/alerts";
 // One entry per destination. Categories are not a destination of their own: they are a filter on Reports,
 // reached from the Overview. Counts live on the page headings, not here.
 type Destination = [string, string, ElementType];
@@ -29,12 +36,19 @@ const nav: Destination[] = [
   ["favorites", "Favorites", Star],
   ["activity", "Activity", ActivityIcon],
 ];
-// Shown to administrators only; the server refuses these APIs to everyone else regardless.
-const administration: Destination[] = [
+const scheduled: Destination = ["scheduled", "Scheduled", CalendarClock];
+// Shown to the administration roles only; the server refuses these APIs to everyone else regardless.
+const administrationPages: Destination[] = [
+  ["admin", "Dashboard", Gauge],
   ["departments", "Departments", Building2],
   ["users", "Users", Users],
   ["access", "Report access", KeyRound],
+  ["sessions", "Sessions", MonitorSmartphone],
+  ["security", "Security", ShieldCheck],
+  ["audit", "Audit log", ScrollText],
 ];
+/** How many alerts the bell lists; Security has them all. */
+const alertsListed = 5;
 
 export function AppShell({
   children,
@@ -43,7 +57,8 @@ export function AppShell({
   page,
   search,
   density,
-  administrator = false,
+  administration = false,
+  schedules = false,
   organization,
   accountControls,
 }: {
@@ -55,8 +70,10 @@ export function AppShell({
   /** The search term in the URL, shown in the shell's search box on list pages. */
   search: string;
   density: Preferences["density"];
-  /** Administrators also see the Administration section: Departments, Users and Report access. */
-  administrator?: boolean;
+  /** The administration roles also see the Administration section, and the alerts behind the bell. */
+  administration?: boolean;
+  /** Someone signed in, who can have reports made on a schedule. */
+  schedules?: boolean;
   /** The organisation's name and logo, shown at the start of the header when an administrator has set them. */
   organization?: Organization;
   accountControls?: ReactNode;
@@ -65,22 +82,41 @@ export function AppShell({
   const showOrganization = !!(organization?.name || organizationLogo);
   const [collapsed, setCollapsed] = useState(true),
     [mobile, setMobile] = useState(false),
-    [menu, setMenu] = useState<"notifications" | "profile" | null>(null),
+    [menu, setMenu] = useState<"notifications" | "alerts" | "profile" | null>(null),
     [read, setRead] = useState(false);
   const route = { page };
-  const compact = collapsed;
+  // Peek: while the rail is collapsed, hovering its expand button opens the full sidebar over the page
+  // (the page does not move), and leaving the sidebar folds it away again. Clicking the button keeps it open.
+  const [peek, setPeek] = useState(false);
+  const peekTimer = useRef<number | undefined>(undefined);
+  const schedulePeek = (open: boolean, delay: number) => {
+    window.clearTimeout(peekTimer.current);
+    peekTimer.current = window.setTimeout(() => setPeek(open), delay);
+  };
+  const canPeek = () => collapsed && !mobile && !!window.matchMedia?.("(hover: hover) and (min-width: 761px)").matches;
+  useEffect(() => () => window.clearTimeout(peekTimer.current), []);
+  useEffect(() => { window.clearTimeout(peekTimer.current); setPeek(false); }, [page, collapsed]);
+  useEffect(() => {
+    if (!peek) return;
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape") setPeek(false); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [peek]);
+  const compact = collapsed && !peek;
   const user = metadata.user,
     notifications = metadata.notifications;
+  const alerts = useAlerts(administration);
+  const newReports = useNewReports(schedules);
   const menuTrigger = useRef<HTMLElement | null>(null);
   // While a report is generating, links that would leave it are paused (not hidden): they say why, and
   // come back the moment the report is ready, fails or is cancelled.
   const running = useBlockingOperation();
   const paused = running ? "Available when the report is ready" : undefined;
   const hold = (event: { preventDefault: () => void }) => { if (running) event.preventDefault(); };
-  const link = ([id, label, Icon]: Destination) => (
+  const link = ([id, label, Icon]: Destination, waiting = 0) => (
     <a
       key={id}
-      aria-label={label}
+      aria-label={waiting ? `${label}, ${waiting} new` : label}
       href={`#/${id}`}
       data-tooltip={running ? `${label} · ${paused}` : label}
       title={paused}
@@ -91,6 +127,7 @@ export function AppShell({
     >
       <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
       <span>{label}</span>
+      {waiting > 0 && <i className="nav-count" aria-hidden="true">{waiting}</i>}
     </a>
   );
   // Rail tooltips are for finding a destination by pointing (or by keyboard focus). Pressing an item
@@ -117,7 +154,7 @@ export function AppShell({
     const trigger = document.activeElement as HTMLElement;
     menuTrigger.current = trigger;
     const panel = document.querySelector<HTMLElement>(".popover");
-    panel?.querySelector<HTMLElement>("button")?.focus();
+    panel?.querySelector<HTMLElement>("a, button")?.focus();
     const dismiss = (restore: boolean) => {
       setMenu(null);
       if (restore) trigger.focus();
@@ -199,7 +236,7 @@ export function AppShell({
   }, [mobile]);
 
   return (
-    <div className={`app ${compact ? "collapsed" : ""} ${density}`}>
+    <div className={`app ${compact ? "collapsed" : ""}${peek ? " peeking" : ""} ${density}`}>
       <a
         className="skip-link"
         href="#main-content"
@@ -221,6 +258,8 @@ export function AppShell({
         id="workspace-sidebar"
         className={`sidebar ${mobile ? "mobile-open" : ""}`}
         aria-label="Main navigation"
+        onMouseEnter={() => { if (peek) window.clearTimeout(peekTimer.current); }}
+        onMouseLeave={() => { if (peek) schedulePeek(false, 180); }}
       >
         <a
           aria-label={`${productName} overview`}
@@ -233,12 +272,13 @@ export function AppShell({
           <Brand />
         </a>
         <nav aria-label="Workspace">
-          {nav.map(link)}
+          {nav.map(page => link(page))}
+          {schedules && link(scheduled, newReports)}
         </nav>
-        {administrator && (
+        {administration && (
           <nav className="sidebar-section" aria-labelledby="sidebar-administration">
             <h2 id="sidebar-administration">Administration</h2>
-            {administration.map(link)}
+            {administrationPages.map(page => link(page))}
           </nav>
         )}
         <div className="sidebar-bottom">
@@ -264,8 +304,10 @@ export function AppShell({
           <button
             className="collapse-button"
             onClick={() => setCollapsed(!collapsed)}
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            data-tooltip={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            onMouseEnter={() => { if (canPeek()) schedulePeek(true, 90); }}
+            onMouseLeave={() => { if (!peek) window.clearTimeout(peekTimer.current); }}
+            aria-label={peek ? "Keep sidebar open" : collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            data-tooltip={peek ? undefined : collapsed ? "Expand sidebar" : "Collapse sidebar"}
             aria-expanded={!collapsed}
           >
             {collapsed ? (
@@ -273,7 +315,7 @@ export function AppShell({
             ) : (
               <PanelLeftClose size={18} strokeWidth={1.75} aria-hidden="true" />
             )}
-            <span>Collapse sidebar</span>
+            <span>{peek ? "Keep sidebar open" : "Collapse sidebar"}</span>
           </button>
         </div>
       </aside>
@@ -336,6 +378,36 @@ export function AppShell({
                   >
                     Dismiss
                   </button>
+                </div>
+              )}
+            </div>}
+            {alerts && <div className="popover-anchor">
+              <button className="icon-button notification-button" aria-expanded={menu === "alerts"}
+                aria-label={alerts.waiting ? `Alerts, ${alerts.waiting} to review` : "Alerts, none to review"}
+                onClick={() => setMenu(menu === "alerts" ? null : "alerts")}>
+                <Bell size={19} aria-hidden="true" />
+                {alerts.waiting > 0 && <span className="alert-count" aria-hidden="true">{alerts.waiting > 9 ? "9+" : alerts.waiting}</span>}
+              </button>
+              {menu === "alerts" && (
+                <div className="popover alerts-popover" role="dialog" aria-label="Alerts">
+                  <strong>Alerts</strong>
+                  {alerts.alerts.length === 0 ? <p>Nothing to review.</p> : (
+                    <ul>
+                      {alerts.alerts.slice(0, alertsListed).map(alert => (
+                        <li key={alert.id}>
+                          <a href={alertLink(alert)} title={paused} aria-disabled={running ? true : undefined}
+                            onClick={event => { hold(event); if (!running) setMenu(null); }}>
+                            <span>{alertTitle(alert)}</span>
+                            <small>{[alert.detail, alertTimes(alert)].filter(Boolean).join(". ")}</small>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <a className="text-button" href="#/security" title={paused} aria-disabled={running ? true : undefined}
+                    onClick={event => { hold(event); if (!running) setMenu(null); }}>
+                    {alerts.waiting > alertsListed ? `See all ${alerts.waiting} in Security` : "Open Security"}
+                  </a>
                 </div>
               )}
             </div>}

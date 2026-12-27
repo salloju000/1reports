@@ -152,7 +152,7 @@ export function Catalog({
         aria-busy={result.loading}>
         <RefreshBar active={refreshing} />
         {result.error ? (
-          <ErrorState text={result.error} retry={result.retry} />
+          <ErrorState text={result.error} retry={result.retry} retryAt={result.retryAt} retrying={result.loading} />
         ) : !result.data ? (
           <CatalogSkeleton />
         ) : (

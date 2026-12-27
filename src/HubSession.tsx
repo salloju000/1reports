@@ -2,7 +2,15 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { App } from "./App";
 import { BrandLogo, productName } from "./components/Brand";
 import { ShellSkeleton } from "./components/Skeleton";
-import { apiRequest, ApiError, csrfToken } from "./services/api";
+import { ConnectionBanner, ConnectionError, StartupNotice } from "./components/ConnectionStatus";
+import { autoRetryDelay, classifyFailure, failureDetails, failureMessage, useSlowWait, withRetry } from "./services/network";
+import { explainFailure, useHealthWhile } from "./services/health";
+import { clearWorkspace } from "./services/workspaceCache";
+import { clearPending, pendingCount } from "./services/pendingChanges";
+import { clearLastRuns } from "./services/lastRun";
+import { apiRequest, ApiError, csrfToken, endReason } from "./services/api";
+import { dateAndTime, sessionEndedMessage } from "./services/admin";
+import type { Permission, RoleKey } from "./services/roles";
 import { FormError, people } from "./services/people";
 import { readOrganization, type Organization } from "./services/organization";
 import { Eye, EyeOff, LockKeyhole, ShieldAlert, UserRound, X, type LucideIcon } from "lucide-react";
@@ -12,12 +20,17 @@ type Account = {
   fullName?: string; userName?: string; department?: { id: string; name: string } | null;
   preferences?: { view: "list" | "grid"; density: "comfortable" | "compact" } | null;
   organization: Organization;
+  role?: RoleKey; permissions?: Permission[]; restricted?: boolean;
 };
 
-async function readAccount(signal: AbortSignal): Promise<Account | null> {
+/** The signed-in account, or null when there is none; `onEnded` then hears why, if the server ended the session. */
+async function readAccount(signal: AbortSignal, onEnded?: (reason: string | null) => void): Promise<Account | null> {
   const response = await apiRequest("auth/me", { signal });
-  if (response.status === 401) return null;
-  if (!response.ok) throw new ApiError(response.status);
+  if (response.status === 401) {
+    onEnded?.(endReason(response));
+    return null;
+  }
+  if (!response.ok) throw ApiError.from(response);
   const account = await response.json();
   if (typeof account?.id !== "string" || typeof account.email !== "string" ||
       !Array.isArray(account.roles) || !account.roles.every((role: unknown) => typeof role === "string")) {
@@ -27,13 +40,14 @@ async function readAccount(signal: AbortSignal): Promise<Account | null> {
 }
 
 function sessionError(error: unknown, action: "sign in" | "sign out") {
+  if (error instanceof FormError) return error.message;
   if (error instanceof ApiError) {
     if (error.status === 401) return "Sign-in failed. Check your email or username and password.";
     if (error.status === 403) return "You do not have permission to complete this request.";
     if (error.status === 429) return "Too many requests. Wait a minute and try again.";
     if (error.status === 400) return "The request could not be verified. Try again.";
   }
-  return `Unable to ${action}. Try again or contact your administrator.`;
+  return failureMessage(error, `Unable to ${action}. Try again or contact your administrator.`);
 }
 
 export function HubSession() {
@@ -41,6 +55,10 @@ export function HubSession() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [restoreAttempt, setRestoreAttempt] = useState(0);
+  // Set only once start-up has given up (after retrying a slow or briefly unavailable connection).
+  const [startupFailure, setStartupFailure] = useState<{ message: string; details: string; retryIn?: number }>();
+  // Failed start-ups in a row, to space out the automatic retries.
+  const failures = useRef(0);
   const active = useRef<AbortController | null>(null);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
   const [notice, setNotice] = useState("");
@@ -50,14 +68,26 @@ export function HubSession() {
   useEffect(() => {
     if (!secure) return;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
-    void readAccount(signal).then(
-      (user) => { if (!controller.signal.aborted) setAccount(user); },
-      () => {
-        if (!controller.signal.aborted) {
-          setError("Unable to restore your session.");
-          setAccount(null);
-        }
+    // Keep the loading screen up while the connection is slow, offline or briefly failing; show an error only
+    // once the retries are used up.
+    let ended: string | null = null;
+    void withRetry(signal => readAccount(signal, reason => { ended = reason; }), controller.signal).then(
+      (user) => {
+        if (controller.signal.aborted) return;
+        failures.current = 0;
+        // Opening the app after an administrator ended the session says so; an ordinary visit just asks to sign in.
+        if (!user && ended) expire(ended);
+        else setAccount(user);
+      },
+      async (failure: unknown) => {
+        if (controller.signal.aborted) return;
+        const message = await explainFailure(failure,
+          `Unable to connect to ${productName}. Try again, or contact your administrator if this continues.`);
+        if (controller.signal.aborted) return;
+        failures.current += 1;
+        // A refusal (an HTTP 4xx) won't change by waiting; everything else might.
+        const retryIn = classifyFailure(failure) === "refused" ? undefined : autoRetryDelay(failures.current);
+        setStartupFailure({ message, details: failureDetails(failure, message), retryIn });
       },
     );
     return () => {
@@ -75,12 +105,14 @@ export function HubSession() {
       pending = controller;
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
       try {
-        const user = await readAccount(signal);
+        let ended: string | null = null;
+        const user = await readAccount(signal, reason => { ended = reason; });
         if (!controller.signal.aborted && !active.current) {
-          if (!user) expire();
+          if (!user) expire(ended);
           else if (user.id !== account?.id || user.email !== account?.email ||
               user.roles.join() !== account?.roles.join() ||
               user.department?.id !== account?.department?.id ||
+              user.permissions?.join() !== account?.permissions?.join() || user.restricted !== account?.restricted ||
               JSON.stringify(user.organization) !== JSON.stringify(account?.organization)) setAccount(user);
         }
       } catch {
@@ -89,20 +121,27 @@ export function HubSession() {
         pending = undefined;
       }
     }
+    const refused = (event: Event) => expire((event as CustomEvent<string | null>).detail);
     window.addEventListener("focus", checkSession);
-    window.addEventListener("hub-unauthorized", expire);
+    window.addEventListener("hub-unauthorized", refused);
     const interval = window.setInterval(checkSession, 60_000);
     return () => {
       window.removeEventListener("focus", checkSession);
-      window.removeEventListener("hub-unauthorized", expire);
+      window.removeEventListener("hub-unauthorized", refused);
       window.clearInterval(interval);
       pending?.abort();
     };
   }, [account]);
 
-  function expire() {
+  function expire(reason?: string | null) {
+    clearLastRuns();
+    // Someone else closed this session, perhaps because the device is lost: keep nothing of the account here.
+    if (reason === "administrator" || reason === "deactivated" || reason === "suspended") {
+      clearWorkspace();
+      clearPending();
+    }
     setAccount(null);
-    setError("Your session expired. Sign in again.");
+    setError(sessionEndedMessage(reason));
   }
 
   async function changeSession(action: "sign in" | "sign out", credentials?: FormData) {
@@ -124,13 +163,26 @@ export function HubSession() {
           email: credentials.get("email"), password: credentials.get("password"),
         }) : undefined,
       });
-      if (!response.ok) throw new ApiError(response.status);
+      if (credentials && response.status === 403) {
+        // The password was right, but the account is held back: say until when.
+        const problem = await response.json().catch(() => null);
+        if (problem?.code === "suspended") throw new FormError({}, typeof problem.until === "string"
+          ? `Your account is suspended until ${dateAndTime(problem.until)}. Contact your administrator.`
+          : "Your account is suspended. Contact your administrator.");
+      }
+      if (!response.ok) throw ApiError.from(response);
       if (!credentials) {
+        // Signed out on purpose: this browser keeps nothing of theirs.
+        clearWorkspace();
+        clearPending();
+        clearLastRuns();
         setAccount(null);
         return;
       }
       const user = await readAccount(signal);
       if (!user) throw new Error("The browser could not establish a Hub session.");
+      // A fresh sign-in starts clean: no report reopens with an earlier session's parameters.
+      clearLastRuns();
       setAccount(user);
     } catch (failure) {
       if (controller.signal.aborted) return;
@@ -154,6 +206,10 @@ export function HubSession() {
     if (!account && (secure || !import.meta.env.DEV)) document.title = `Sign in · ${productName}`;
   }, [account, secure]);
 
+  const starting = secure && account === undefined && !error && !startupFailure;
+  const slowStart = useSlowWait(starting);
+  const startupHealth = useHealthWhile(slowStart);
+
   if (!secure && import.meta.env.DEV) return (
     <>
       {!noticeDismissed && (
@@ -166,17 +222,31 @@ export function HubSession() {
           </button>
         </div>
       )}
+      <ConnectionBanner />
       <App />
     </>
   );
 
-  // Most visits are by people already signed in: show the workspace taking shape while the session is checked.
-  if (secure && account === undefined && !error) return <ShellSkeleton label="Restoring your session…" />;
+  if (startupFailure) return <ConnectionError message={startupFailure.message} details={startupFailure.details}
+    retryInSeconds={startupFailure.retryIn} onRetry={() => {
+      setStartupFailure(undefined);
+      setRestoreAttempt((value) => value + 1);
+    }} />;
 
-  if (account) return (
+  // Most visits are by people already signed in: show the workspace taking shape while the session is checked.
+  if (starting) return <>
+    <ShellSkeleton label="Restoring your session…" />
+    <StartupNotice slow={slowStart} health={startupHealth} />
+  </>;
+
+  if (account) return <>
+    <ConnectionBanner />
     <App key={JSON.stringify([account.id, account.roles, account.department?.id])} session={{
       email: account.email,
       administrator: account.roles.includes("Administrator"),
+      role: account.role,
+      permissions: account.permissions,
+      restricted: account.restricted,
       fullName: account.fullName,
       userName: account.userName,
       department: account.department ?? null,
@@ -185,10 +255,15 @@ export function HubSession() {
       onOrganizationChange: organization => setAccount(current => current && { ...current, organization }),
       busy,
       error,
-      signOut: () => void changeSession("sign out"),
-      onUnauthorized: expire,
+      signOut: () => {
+        const unsent = pendingCount(account.email);
+        if (unsent && !window.confirm(`${unsent === 1 ? "1 change hasn't" : `${unsent} changes haven't`} reached the server yet ` +
+          "and will be lost if you sign out now. Sign out anyway?")) return;
+        void changeSession("sign out");
+      },
+      onUnauthorized: () => expire(),
     }} />
-  );
+  </>;
 
   return (
     <main className="sign-in-layout">
@@ -223,13 +298,6 @@ export function HubSession() {
           </fieldset>
         </form>}
       {error && <p className="error-banner" role="alert">{error}</p>}
-      {error === "Unable to restore your session." && (
-        <button className="text-button" onClick={() => {
-          setAccount(undefined);
-          setError("");
-          setRestoreAttempt((value) => value + 1);
-        }}>Retry session restoration</button>
-      )}
       </section>
       <footer className="sign-in-footer">© {new Date().getFullYear()} {productName}. All rights reserved.</footer>
     </main>

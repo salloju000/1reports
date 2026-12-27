@@ -98,7 +98,8 @@ it("lets an administrator save the missing login, then shows the report's parame
   fireEvent.change(password, { target: { value: "typed-secret" } });
   fireEvent.click(screen.getByRole("button", { name: "Test and save login" }));
 
-  expect(await screen.findByLabelText("Plant")).toBeVisible();
+  // The popup opens just after its fields are added.
+  await waitFor(() => expect(screen.getByLabelText("Plant")).toBeVisible());
   expect(sent).toHaveLength(1);
   expect(sent[0].method).toBe("PUT");
   expect(sent[0].url).toContain("admin/report-databases/warehouse");

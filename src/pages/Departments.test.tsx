@@ -97,7 +97,7 @@ it("groups administration in the sidebar and drops the Recent and Help screens",
   render(<App session={session()} />);
   const administration = await screen.findByRole("navigation", { name: "Administration" });
   expect(within(administration).getAllByRole("link").map(link => link.getAttribute("aria-label")))
-    .toEqual(["Departments", "Users", "Report access"]);
+    .toEqual(["Dashboard", "Departments", "Users", "Report access", "Sessions", "Security", "Audit log"]);
   await waitFor(() => expect(window.location.hash).toBe("#/overview"));
   for (const name of ["Recent", "Help & Support"]) expect(screen.queryByRole("link", { name })).not.toBeInTheDocument();
   window.location.hash = "#/help";

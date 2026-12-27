@@ -157,6 +157,34 @@ describe("accessible controls and activity", () => {
     );
     await waitFor(() => expect(opener).toHaveFocus());
   });
+  it("opens the collapsed sidebar over the page on hover of its expand button, and folds it away on leave", async () => {
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: true, media: query, onchange: null,
+      addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const adapter = alternativeRepository();
+      const { container } = render(<App {...adapter} />);
+      const expand = await screen.findByRole("button", { name: "Expand sidebar" });
+      const app = container.querySelector(".app")!;
+      fireEvent.mouseEnter(expand);
+      await waitFor(() => expect(app).toHaveClass("peeking"));
+      expect(app).not.toHaveClass("collapsed");
+      fireEvent.mouseLeave(container.querySelector(".sidebar")!);
+      await waitFor(() => expect(app).toHaveClass("collapsed"));
+      expect(app).not.toHaveClass("peeking");
+      // Clicking while it peeks keeps it open.
+      fireEvent.mouseEnter(expand);
+      await waitFor(() => expect(app).toHaveClass("peeking"));
+      fireEvent.click(screen.getByRole("button", { name: "Keep sidebar open" }));
+      await screen.findByRole("button", { name: "Collapse sidebar" });
+      expect(app).not.toHaveClass("peeking");
+      expect(app).not.toHaveClass("collapsed");
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
+  });
   it("keeps navigation names while collapsed and dismisses popovers and drawer with Escape", async () => {
     const adapter = alternativeRepository();
     render(<App {...adapter} />);

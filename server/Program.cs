@@ -49,8 +49,10 @@ builder.Services.ConfigureApplicationCookie(options =>
     options.Cookie.HttpOnly = true;
     options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
     options.Cookie.SameSite = SameSiteMode.Lax;
-    options.ExpireTimeSpan = TimeSpan.FromHours(8);
+    options.ExpireTimeSpan = HubSessions.Lifetime;
     options.SlidingExpiration = false;
+    // The session's own record first, then the account's security stamp (see HubSessions).
+    options.Events.OnValidatePrincipal = HubSessions.ValidateAsync;
     options.Events.OnRedirectToLogin = context =>
     {
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
@@ -62,7 +64,7 @@ builder.Services.ConfigureApplicationCookie(options =>
         return Task.CompletedTask;
     };
 });
-builder.Services.AddAuthorizationBuilder().SetFallbackPolicy(
+builder.Services.AddAuthorizationBuilder().AddAdminPolicies().SetFallbackPolicy(
     new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
 builder.Services.AddAntiforgery(options =>
 {
@@ -82,6 +84,14 @@ builder.Services.AddRateLimiter(options =>
             Window = TimeSpan.FromMinutes(1),
             QueueLimit = 0,
         }));
+    options.AddPolicy("health", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 120,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+        }));
     options.AddPolicy("sign-in", context => RateLimitPartition.GetFixedWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new FixedWindowRateLimiterOptions
@@ -92,10 +102,20 @@ builder.Services.AddRateLimiter(options =>
         }));
 });
 
+builder.Services.AddSingleton<HubSessions>();
+builder.Services.AddSingleton<HubAlerts>();
 builder.Services.AddSingleton<IReportCredentialStore, ReportCredentialStore>();
 builder.Services.AddSingleton<CrystalCatalog>();
-builder.Services.AddSingleton<ICrystalReportCatalog>(services => services.GetRequiredService<CrystalCatalog>());
+// Everyone sees reports under the titles administrators gave them (see ReportTitles).
+builder.Services.AddSingleton<ReportTitles>();
+builder.Services.AddHostedService<ReportTitlesLoader>();
+builder.Services.AddSingleton<ICrystalReportCatalog>(services =>
+    new TitledCatalog(services.GetRequiredService<CrystalCatalog>(), services.GetRequiredService<ReportTitles>()));
 builder.Services.AddHostedService(services => services.GetRequiredService<CrystalCatalog>());
+builder.Services.AddSingleton<SystemMonitor>();
+builder.Services.AddHostedService(services => services.GetRequiredService<SystemMonitor>());
+builder.Services.AddSingleton<ScheduleRunner>();
+builder.Services.AddHostedService(services => services.GetRequiredService<ScheduleRunner>());
 var app = builder.Build();
 if (Environment.GetEnvironmentVariable("HUB_EMPLOYEE_ACTION") is { Length: > 0 } action)
 {
@@ -177,6 +197,7 @@ else
 {
     app.UseForwardedHeaders();
 }
+app.UseRequestId();
 app.UseExceptionHandler(error => error.Run(context =>
     Results.Problem(statusCode: StatusCodes.Status500InternalServerError).ExecuteAsync(context)));
 app.UseWhen(context => !context.Request.Path.StartsWithSegments("/api"), frontend =>
@@ -192,13 +213,19 @@ app.Use(async (context, next) =>
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter();
+app.MapHealth();
 app.MapHubAuthentication();
 app.MapSqlConnectionCheck();
 app.MapCrystalReports();
+app.MapSavedSets();
+app.MapSchedules();
 app.MapReportAdministration();
 app.MapWorkspace();
 app.MapPeopleAdministration();
+app.MapSessionAdministration();
+app.MapInsight();
 app.MapReportAssignments();
+app.MapReportDetails();
 app.MapAccount();
 app.MapOrganization();
 app.Run();

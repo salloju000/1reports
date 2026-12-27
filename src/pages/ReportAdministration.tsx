@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SettingRowsSkeleton } from "../components/Skeleton";
 import { CheckCircle2, Database, FileText, Upload, X } from "lucide-react";
-import { apiRequest, csrfToken } from "../services/api";
+import { apiRequest, csrfToken, readJson } from "../services/api";
+import { useAsync } from "../hooks/useHub";
 import { DatabaseLoginForm } from "../components/DatabaseLoginForm";
 import { useOperation } from "../services/operations";
 
@@ -194,17 +195,12 @@ export function ReportUpload({ onPublished }: { onPublished: () => void }) {
 
 /** Administrator list of every database the reports use, with its saved login (never the password). */
 export function ReportDatabases({ revision }: { revision: number }) {
-  const [databases, setDatabases] = useState<DatabaseView[] | null>(null);
-  const [error, setError] = useState("");
+  const loaded = useAsync(() => readJson<DatabaseView[]>("admin/report-databases"), [revision], true);
+  const databases = loaded.data ?? null;
+  const [removeError, setRemoveError] = useState("");
+  const error = removeError || loaded.error;
   const [editing, setEditing] = useState("");
-  const load = useCallback(() => {
-    setError("");
-    void apiRequest("admin/report-databases").then(async response => {
-      if (!response.ok) throw new Error();
-      setDatabases(await response.json());
-    }).catch(() => setError("Unable to load the report databases. Try again."));
-  }, []);
-  useEffect(load, [load, revision]);
+  const load = () => { setRemoveError(""); loaded.retry(); };
 
   return <section className="settings-group report-admin" aria-labelledby="report-databases-title">
     <header className="settings-group-head"><div>
@@ -234,7 +230,7 @@ export function ReportDatabases({ revision }: { revision: number }) {
                 if (!window.confirm(`Remove the saved login for ${database.label}? Reports that use it will stop running until a new login is saved.`)) return;
                 void send(`admin/report-databases/${encodeURIComponent(database.id)}`, "DELETE")
                   .then(response => { if (!response.ok && response.status !== 404) throw new Error(); load(); })
-                  .catch(() => setError("The login could not be removed. Try again."));
+                  .catch(() => setRemoveError("The login could not be removed. Try again."));
               }}>Remove login</button>}
             </div>}
         </div>
@@ -242,6 +238,8 @@ export function ReportDatabases({ revision }: { revision: number }) {
           onCancel={() => setEditing("")} onSaved={() => { setEditing(""); load(); }} />}
       </li>)}
     </ul>}
-    {error && <p className="error-banner" role="alert">{error}</p>}
+    {error && <p className="error-banner" role="alert">{error}
+      {!removeError && <button type="button" className="text-button" onClick={loaded.retry} disabled={loaded.loading}>
+        {loaded.loading ? "Trying again…" : "Try again"}</button>}</p>}
   </section>;
 }

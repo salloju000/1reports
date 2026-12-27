@@ -11,8 +11,13 @@ import "@fontsource/ibm-plex-sans/400.css";
 import "@fontsource/ibm-plex-sans/500.css";
 import "@fontsource/ibm-plex-sans/600.css";
 import "../styles.css";
+import type { Permission, RoleKey } from "../services/roles";
 
-const administrator = new URLSearchParams(window.location.search).get("role") !== "user";
+// ?role=user-manager, auditor or user shows the app as that role; ?restricted=1 as someone who can't run reports.
+const viewer = (new URLSearchParams(window.location.search).get("role") ?? "administrator") as RoleKey;
+const administrator = viewer === "administrator";
+const permissions: Permission[] = ({ administrator: ["view", "people", "administer"], "user-manager": ["view", "people"], auditor: ["view"], user: [] } as
+  Record<RoleKey, Permission[]>)[viewer];
 const day = (offset: number) => new Date(Date.now() - offset * 86_400_000).toISOString();
 
 const reports = [
@@ -81,17 +86,19 @@ function crc32(bytes: Uint8Array) {
   return (crc ^ -1) >>> 0;
 }
 function sampleXlsx() {
-  const rows = [["Job no", "Customer", "Plant", "Order date", "Quantity (kg)", "Value"]];
+  // Laid out as Crystal does: the title, the headings, the records, then totals under their own columns.
+  const rows = [["Job value by customer 01-11-2026 to 18-11-2026"], ["Job no", "Customer", "Plant", "Order date", "Quantity (kg)", "Value"]];
   for (let index = 1; index <= 40; index++)
     rows.push([`J-${24000 + index}`, ["Asian Foods", "Brite Pack", "Coastal Dairy", "Delta Snacks"][index % 4],
       `P0${(index % 5) + 1}`, `2026-11-${String((index % 18) + 1).padStart(2, "0")}`, String(150 + index * 37), (index * 1234.5).toFixed(2)]);
+  rows.push(["Grand Total", "", "", "", "36340", "1012290.00"]);
   const cell = (value: string, column: number, row: number) => {
     const ref = String.fromCharCode(65 + column) + (row + 1);
     return /^-?\d+(\.\d+)?$/.test(value) ? `<c r="${ref}"><v>${value}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t>${value}</t></is></c>`;
   };
   const sheet = `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${
     rows.map((row, r) => `<row r="${r + 1}">${row.map((value, c) => cell(value, c, r)).join("")}</row>`).join("")}</sheetData></worksheet>`;
-  const files: [string, string][] = [["xl/worksheets/sheet1.xml", sheet]];
+  const files: [string, string][] = [["xl/worksheets/Sheet1.xml", sheet]];
   const encoder = new TextEncoder();
   const parts: Uint8Array[] = [], central: Uint8Array[] = [];
   let offset = 0;
@@ -115,6 +122,56 @@ function sampleXlsx() {
     { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
+// Saved parameters, kept in memory. "Job value" has two to start with, one of them shared.
+type PreviewSet = { id: string; name: string; values: Record<string, unknown>; shared: boolean; by: string | null; mine: boolean; canChange: boolean };
+const savedSets = new Map<string, PreviewSet[]>([["estimate", [
+  { id: "set-1", name: "Chakan, this month", values: { period: { start: "@month-start", end: "@today" }, plants: ["P01 Chakan"] },
+    shared: false, by: null, mine: true, canChange: true },
+  { id: "set-2", name: "All western plants, last month", values: { period: { start: "@last-month-start", end: "@last-month-end" },
+    plants: ["P01 Chakan", "P02 Daman", "P03 Silvassa"], grade: "BOPP" }, shared: true, by: "Asha Patil", mine: false, canChange: administrator },
+]]]);
+
+// Scheduled reports, kept in memory: a new one is ready after a few seconds. ?schedules=none starts without any.
+type PreviewRun = { id: string; at: string; status: string; reason: string | null; opened: boolean; values: Record<string, unknown> | null };
+type PreviewSchedule = { id: string; reportId: string; frequency: string; day: number; time: string; nextRunAt: string;
+  values: Record<string, unknown>; runs: PreviewRun[] };
+const morning = (daysAgo: number) => { const at = new Date(); at.setDate(at.getDate() - daysAgo); at.setHours(7, 1, 0, 0); return at.toISOString(); };
+const dayBefore = (at: string) => { const day = new Date(at); day.setDate(day.getDate() - 1); return day.toLocaleDateString("en-CA"); };
+const madeRun = (id: string, daysAgo: number, values: (day: string) => Record<string, unknown>, opened = true): PreviewRun =>
+  ({ id, at: morning(daysAgo), status: "ready", reason: null, opened, values: values(dayBefore(morning(daysAgo))) });
+const planned = new Map<string, PreviewSchedule>(new URLSearchParams(window.location.search).get("schedules") === "none" ? [] : ([
+  { id: "plan-1", reportId: "estimate", frequency: "daily", day: 0, time: "07:00", nextRunAt: morning(-1),
+    values: { period: { start: "@yesterday", end: "@yesterday" }, plants: ["P01 Chakan"] },
+    runs: [0, 1, 2, 3, 4].map(ago => madeRun(`run-1-${ago}`, ago, day => ({ period: { start: day, end: day }, plants: ["P01 Chakan"] }), ago > 0)) },
+  { id: "plan-2", reportId: "wip", frequency: "monthly", day: 1, time: "06:30", nextRunAt: morning(-6), values: {},
+    runs: [{ id: "run-2-0", at: morning(1), status: "failed", reason: "datasource-unavailable", opened: false, values: {} }, madeRun("run-2-1", 9, () => ({}))] },
+] as PreviewSchedule[]).map(plan => [plan.id, plan]));
+function makeOne(plan: PreviewSchedule) {
+  const run: PreviewRun = { id: crypto.randomUUID(), at: new Date().toISOString(), status: "waiting", reason: null, opened: false, values: null };
+  plan.runs = [run, ...plan.runs.filter(row => row.status !== "failed")];
+  setTimeout(() => Object.assign(run, { status: "ready", at: new Date().toISOString(), values: {} }), 6000);
+}
+function previewSchedules(path: string, method: string, body: BodyInit | null | undefined) {
+  if (path === "schedules/new") return Response.json({ count: [...planned.values()].filter(plan => plan.runs.some(run => run.status === "ready" && !run.opened)).length });
+  if (path === "schedules" && method === "GET") return Response.json([...planned.values()].map(plan => {
+    const report = reports.find(row => row.id === plan.reportId);
+    return { ...plan, reportName: report?.name ?? null, category: report?.category ?? null, prompts: detail(plan.reportId).prompts };
+  }));
+  const file = path.match(/^schedules\/runs\/([^/]+)\/file$/);
+  if (file) {
+    planned.forEach(plan => { if (plan.runs.some(run => run.id === file[1])) plan.runs.forEach(run => { run.opened = true; }); });
+    return new Response(samplePdf());
+  }
+  const [, id, action] = path.match(/^schedules(?:\/([^/]+))?(?:\/(run))?$/) ?? [];
+  if (method === "DELETE") { planned.delete(id); return new Response(null, { status: 204 }); }
+  if (action) { makeOne(planned.get(id)!); return new Response(null, { status: 204 }); }
+  const before = planned.get(id);
+  const plan: PreviewSchedule = { runs: [], ...before, ...JSON.parse(String(body)), id: id ?? crypto.randomUUID(), nextRunAt: morning(-1) };
+  if (JSON.stringify(before?.values) !== JSON.stringify(plan.values)) makeOne(plan);
+  planned.set(plan.id, plan);
+  return Response.json({ id: plan.id });
+}
+
 function detail(id: string) {
   const report = reports.find(item => item.id === id)!;
   const pending = needsLogin.has(id) && !saved.has(databases[id].id);
@@ -125,6 +182,7 @@ function detail(id: string) {
     setupRequired: pending,
     canConfigure: administrator,
     connections: administrator ? [{ ...connection, status: pending ? "needs-login" : "ready" }] : [],
+    sets: pending ? [] : savedSets.get(id) ?? [], canShare: administrator,
   };
 }
 
@@ -171,6 +229,16 @@ window.fetch = async (input, init) => {
     const format = JSON.parse(String(init?.body ?? "{}")).format;
     return new Response(format === "xlsx" ? sampleXlsx() : samplePdf());
   }
+  const set = path.match(/^reports\/([^/]+)\/sets(?:\/([^/]+))?$/);
+  if (set) {
+    const others = (savedSets.get(set[1]) ?? []).filter(row => row.id !== set[2]);
+    if (method === "DELETE") { savedSets.set(set[1], others); return new Response(null, { status: 204 }); }
+    const saved = { by: null, mine: true, canChange: true, id: set[2] ?? crypto.randomUUID(), ...JSON.parse(String(init?.body)) };
+    savedSets.set(set[1], [...others, saved]);
+    return Response.json(saved);
+  }
+  if (path === "reports") return Response.json(reports.map(({ id, name, category }) => ({ id, name, category })));
+  if (path.startsWith("schedules")) return previewSchedules(path, method, init?.body);
   const report = path.match(/^reports\/([^/]+)$/);
   if (report) return Response.json(detail(report[1]));
   const login = path.match(/^admin\/report-databases\/([^/]+)$/);
@@ -183,6 +251,8 @@ window.fetch = async (input, init) => {
     { id: "vision", label: "visionTest", source: "visionTest", database: "visionTest", provider: "ODBC (RDO)",
       status: "needs-login", reports: ["WIP Stock Details For Slitting"] },
   ]);
+  const adminAnswer = previewAdmin(path, new URL(url, window.location.href).searchParams);
+  if (adminAnswer) return adminAnswer;
   const directory = previewPeople(path, method, init?.body);
   if (directory) return directory;
   return new Response(null, { status: 404 });
@@ -192,12 +262,14 @@ window.fetch = async (input, init) => {
 const departments = ["Estimation", "Pouching & Bag Making", "Slitting & Rewinding", "Printing", "Lamination",
   "Quality Assurance", "Stores & Inventory", "Dispatch & Logistics"]
   .map((name, index) => ({ id: `dep-${index + 1}`, name, description: null as string | null }));
+const account = { role: "user" as RoleKey, locked: false, suspendedUntil: null as string | null, suspendedReason: null as string | null,
+  restricted: false, restrictedReason: null as string | null, createdAt: null as string | null, lastUsedAt: null as string | null };
 const staff = [
-  { id: "u1", fullName: "Admin User", userName: "admin@srpl.example", email: "admin@srpl.example", departmentId: "dep-4", active: true, administrator: true, invitationPending: false },
-  { id: "u2", fullName: "Asha Patil", userName: "asha.patil", email: "asha.patil@srpl.example", departmentId: "dep-1", active: true, administrator: false, invitationPending: false },
-  { id: "u3", fullName: "Ravi Kumar", userName: "ravi.kumar", email: "ravi.kumar@srpl.example", departmentId: "dep-1", active: true, administrator: false, invitationPending: true },
-  { id: "u4", fullName: "Meena Iyer", userName: "meena.iyer", email: "meena.iyer@srpl.example", departmentId: "dep-2", active: false, administrator: false, invitationPending: false },
-  { id: "u5", fullName: "Sunil Rao", userName: "sunil.rao", email: "sunil.rao@srpl.example", departmentId: "dep-5", active: true, administrator: false, invitationPending: false },
+  { ...account, id: "u1", fullName: "Admin User", userName: "admin@srpl.example", email: "admin@srpl.example", departmentId: "dep-4", active: true, administrator: true, role: "administrator" as RoleKey, lastUsedAt: new Date().toISOString(), invitationPending: false },
+  { ...account, id: "u2", fullName: "Asha Patil", userName: "asha.patil", email: "asha.patil@srpl.example", departmentId: "dep-1", active: true, administrator: false, role: "user-manager" as RoleKey, lastUsedAt: new Date(Date.now() - 180_000).toISOString(), invitationPending: false },
+  { ...account, id: "u3", fullName: "Ravi Kumar", userName: "ravi.kumar", email: "ravi.kumar@srpl.example", departmentId: "dep-1", active: true, administrator: false, invitationPending: true },
+  { ...account, id: "u4", fullName: "Meena Iyer", userName: "meena.iyer", email: "meena.iyer@srpl.example", departmentId: "dep-2", active: false, administrator: false, invitationPending: false },
+  { ...account, id: "u5", fullName: "Sunil Rao", userName: "sunil.rao", email: "sunil.rao@srpl.example", departmentId: "dep-5", active: true, administrator: false, locked: true, lastUsedAt: new Date(Date.now() - 1_300_000).toISOString(), invitationPending: false },
 ];
 // Department collections: department id -> report ids.
 const collections = new Map<string, Set<string>>([["dep-3", new Set(["rolls", "slitting"])], ["dep-1", new Set(["inv"])],
@@ -237,11 +309,19 @@ function previewPeople(path: string, method: string, raw: BodyInit | null | unde
     departments.splice(departments.findIndex(row => row.id === department[1]), 1);
     return new Response(null, { status: 204 });
   }
+  const control = path.match(/^admin\/users\/([^/]+)\/(suspension|restriction|unlock)$/);
+  if (control) {
+    const row = staff.find(user => user.id === control[1])!;
+    if (control[2] === "suspension") Object.assign(row, { suspendedUntil: body.until, suspendedReason: body.until && body.reason });
+    else if (control[2] === "restriction") Object.assign(row, { restricted: body.restricted, restrictedReason: body.restricted ? body.reason : null });
+    else row.locked = false;
+    return Response.json(row);
+  }
   if (path === "admin/users" && method === "GET") return Response.json(staff);
   if (path === "admin/users" && method === "POST") {
     if (staff.some(user => user.userName === body.userName))
       return Response.json({ errors: { userName: ["This username is already in use."] } }, { status: 400 });
-    const user = { id: `u${Date.now()}`, fullName: body.fullName, userName: body.userName, email: body.email,
+    const user = { ...account, role: (body.role ?? "user") as RoleKey, id: `u${Date.now()}`, fullName: body.fullName, userName: body.userName, email: body.email,
       departmentId: body.departmentId, active: body.active !== false, administrator: false, invitationPending: body.access === "invite" };
     staff.push(user);
     return Response.json({ user, invitation: user.invitationPending ? { userId: user.id, token: "preview-token" } : null }, { status: 201 });
@@ -259,10 +339,132 @@ function previewPeople(path: string, method: string, raw: BodyInit | null | unde
   const user = path.match(/^admin\/users\/([^/]+)$/);
   if (user && method === "PUT") {
     const row = staff.find(item => item.id === user[1])!;
-    Object.assign(row, { fullName: body.fullName, userName: body.userName, email: body.email, departmentId: body.departmentId });
+    Object.assign(row, { fullName: body.fullName, userName: body.userName, email: body.email, departmentId: body.departmentId,
+      role: body.role, administrator: body.role === "administrator" });
     return Response.json(row);
   }
   return null;
+}
+
+// Sessions and the audit log stand-in: add ?admin=empty or ?admin=error to see those states.
+const adminState = new URLSearchParams(window.location.search).get("admin");
+const minutes = (count: number) => new Date(Date.now() - count * 60_000).toISOString();
+const sessionRow = (id: string, userId: string, signedIn: number, lastActive: number, browser: string, platform: string,
+  device: string, ipAddress: string, ended?: { at: number; reason: string; by?: string }) => ({
+  id, userId, status: ended ? ended.reason === "expired" ? "expired" : "ended" : lastActive >= 15 ? "idle" : "active",
+  createdAt: minutes(signedIn), lastActiveAt: minutes(lastActive), expiresAt: minutes(signedIn - 480),
+  endedAt: ended ? minutes(ended.at) : null as string | null, endReason: ended?.reason ?? null as string | null,
+  endedBy: ended?.by ?? null as string | null, browser, platform, device, ipAddress, current: id === "s1",
+});
+const sessions = [
+  sessionRow("s1", "u1", 95, 0, "Chrome 143", "Windows", "Computer", "192.168.10.24"),
+  sessionRow("s2", "u1", 310, 48, "Safari 19", "iPhone", "Phone", "192.168.10.91"),
+  sessionRow("s3", "u2", 42, 3, "Edge 143", "Windows", "Computer", "192.168.10.37"),
+  sessionRow("s4", "u5", 200, 22, "Chrome 143", "Android", "Tablet", "192.168.10.60"),
+  sessionRow("s5", "u2", 700, 520, "Chrome 143", "Windows", "Computer", "192.168.10.12", { at: 500, reason: "administrator", by: "Admin User" }),
+  sessionRow("s6", "u4", 1300, 900, "Firefox 146", "Windows", "Computer", "192.168.10.15", { at: 820, reason: "expired" }),
+];
+const auditKinds: [string, string | null, string | null, string | null][] = [
+  ["signed-in", "u1", null, "Chrome 143, Windows"], ["session-ended", "u1", "Asha Patil", "Chrome 143, Windows"],
+  ["sign-in-failed", null, "Unknown account", null], ["user-deactivated", "u1", "Meena Iyer", null],
+  ["report-moved", "u1", "Estimate_Detail__Inks_Job&EstCode_ByPlant_Summary", "Estimation → Pouching & Bag Making"],
+  ["database-login-saved", "u1", "PlantmanagerTest", "Login: plant_reader"], ["signed-out", "u2", null, "Edge 143, Windows"],
+  ["organization-updated", "u1", "Shree Rama Packaging", "Name: Shree Rama → Shree Rama Packaging"],
+  ["user-suspended", "u1", "Ravi Kumar", "Until 2027-01-03 18:30 UTC; On leave"], ["alert-reviewed", "u1", "Sunil Rao", "account-locked"],
+];
+const auditGroup = (kind: string) => kind.startsWith("session") ? "sessions" : kind.startsWith("sign") ? "sign-in"
+  : kind.startsWith("user") ? "people" : kind.startsWith("organization") ? "organization" : kind === "alert-reviewed" ? "security" : "reports";
+const auditEvents = Array.from({ length: 120 }, (_, index) => {
+  const [kind, actorId, targetName, detail] = auditKinds[index % auditKinds.length];
+  return { id: 120 - index, at: minutes(index * 37 + 4), kind, actorId,
+    actorName: staff.find(row => row.id === actorId)?.fullName ?? null, targetType: null, targetId: null, targetName, detail,
+    ipAddress: "192.168.10.24" };
+});
+const alertRow = (id: number, kind: string, subject: string, subjectName: string, detail: string, last: number, count = 1) => ({
+  id, kind, subject, subjectName, detail, firstAt: minutes(last * 3), lastAt: minutes(last), count,
+  reviewedAt: null as string | null, reviewedByName: null as string | null });
+const alertRows = [
+  alertRow(6, "account-locked", "u5", "Sunil Rao", "Too many wrong passwords", 4),
+  alertRow(5, "failures-from-address", "192.168.10.60", "192.168.10.60", "10 or more failed sign-ins within 15 minutes", 12, 3),
+  alertRow(4, "administrator-new-place", "u1", "Admin User", "New device and address: Safari 19, iPhone, 192.168.10.91", 310),
+  { ...alertRow(3, "reports-unavailable", "reports", "Reports", "The report catalog did not answer for 3 minutes", 2900),
+    reviewedAt: minutes(2700) as string | null, reviewedByName: "Admin User" as string | null },
+];
+/** A made-up but steady history: quiet weekends, a slowly growing number of accounts. */
+function previewOverview(range: number) {
+  const empty = adminState === "empty";
+  const series = Array.from({ length: range }, (_, index) => {
+    const date = new Date(); date.setDate(date.getDate() - (range - 1 - index));
+    const weekend = date.getDay() === 0;
+    const signIns = empty ? 0 : weekend ? index % 2 : 6 + (index * 7) % 9;
+    return { date: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`,
+      signIns, people: Math.ceil(signIns * 0.7), failed: empty || index % 5 ? 0 : 2, total: empty ? 1 : 18 + Math.floor(index / Math.max(3, range / 6)) };
+  });
+  return {
+    now: minutes(0), days: range, recordedSince: empty ? minutes(20) : minutes(range * 1440 * 0.6),
+    people: empty ? { total: 1, active: 1, inactive: 0, added: 0, signedIn: 1, usingNow: 1, deactivated: 0, invited: 0, suspended: 0, restricted: 0 }
+      : { total: 23, active: 17, inactive: 5, added: 5, signedIn: 4, usingNow: 2, deactivated: 1, invited: 1, suspended: 0, restricted: 0 },
+    series, alerts: empty ? 0 : alertRows.filter(row => !row.reviewedAt).length,
+    health: { checkedAt: minutes(0.5), startedAt: minutes(4200), version: "1.2.0", builtAt: minutes(5000), database: { ok: true, milliseconds: 11.6 },
+      reports: { ok: true, count: 13, scannedAt: minutes(3) }, runs: empty ? { completed: 0, failed: 0 } : { completed: 41, failed: 2 } },
+    events: empty ? [] : auditEvents.slice(0, 6),
+  };
+}
+function previewSecurity(person: (row: typeof staff[number]) => object) {
+  const empty = adminState === "empty";
+  const { id, userId, createdAt, lastActiveAt, ipAddress, browser, platform, device } = sessions[1];
+  const held = empty ? [] : staff;
+  return {
+    now: minutes(0), waiting: empty ? 0 : alertRows.filter(row => !row.reviewedAt).length,
+    alerts: empty ? [] : alertRows.filter(row => !row.reviewedAt), reviewed: empty ? [] : alertRows.filter(row => row.reviewedAt),
+    failures: empty ? { day: 0, week: 0, addresses: [], latest: [] } : { day: 14, week: 31,
+      addresses: [{ address: "192.168.10.60", count: 22, lastAt: minutes(12) }, { address: "192.168.10.37", count: 6, lastAt: minutes(44) }],
+      latest: Array.from({ length: 12 }, (_, index) => ({ id: 60 - index, at: minutes(4 + index * 130), userId: index % 3 ? "u5" : null,
+        name: index % 3 ? "Sunil Rao" : "Unknown account", detail: "Wrong password, Chrome 143, Android", ipAddress: index % 4 ? "192.168.10.60" : "192.168.10.37" })) },
+    people: staff.map(person),
+    locked: held.filter(row => row.locked).map(row => ({ userId: row.id, until: minutes(-11) })),
+    suspended: held.filter(row => row.suspendedUntil).map(row => ({ userId: row.id, until: row.suspendedUntil, reason: row.suspendedReason })),
+    restricted: held.filter(row => row.restricted).map(row => ({ userId: row.id, reason: row.restrictedReason })),
+    unusual: empty ? [] : [{ id, userId, createdAt, lastActiveAt, ipAddress, browser, platform, device, addresses: null, newPlace: "New device and address" }],
+  };
+}
+function previewAdmin(path: string, query: URLSearchParams) {
+  const history = path.match(/^admin\/users\/([^/]+)\/history$/);
+  const review = path.match(/^admin\/alerts\/(\d+)\/review$/);
+  if (!["admin/sessions", "admin/audit", "admin/overview", "admin/security", "admin/alerts"].includes(path) && !review && !history && !/\/end$/.test(path)) return null;
+  if (adminState === "error") return Response.json({ detail: "The database isn't available." }, { status: 503 });
+  const listed = adminState === "empty" ? [] : sessions;
+  const person = (row: typeof staff[number]) => ({ ...row, department: departments.find(item => item.id === row.departmentId)?.name ?? null });
+  if (path === "admin/overview") return Response.json(previewOverview(Number(query.get("days") ?? 30)));
+  if (path === "admin/security") return Response.json(previewSecurity(person));
+  if (path === "admin/alerts") {
+    const waiting = adminState === "empty" ? [] : alertRows.filter(row => !row.reviewedAt);
+    return Response.json({ waiting: waiting.length, alerts: waiting });
+  }
+  if (review) {
+    const alert = alertRows.find(row => row.id === Number(review[1]))!;
+    Object.assign(alert, { reviewedAt: minutes(0), reviewedByName: "Admin User" });
+    return Response.json(alert);
+  }
+  if (path === "admin/sessions")
+    return Response.json({ now: minutes(0), idleMinutes: 15, people: staff.map(person), sessions: listed });
+  if (history) {
+    const user = staff.find(row => row.id === history[1]);
+    return user ? Response.json({ now: minutes(0), person: person(user), sessions: listed.filter(row => row.userId === user.id),
+      failures: adminState === "empty" ? [] : [{ id: 1, at: minutes(44), detail: "Wrong password", ipAddress: "192.168.10.37" }] })
+      : new Response(null, { status: 404 });
+  }
+  const one = path.match(/^admin\/sessions\/([^/]+)\/end$/), all = path.match(/^admin\/users\/([^/]+)\/sessions\/end$/);
+  if (one || all) {
+    const ending = sessions.filter(row => !row.endedAt && !row.current && (one ? row.id === one[1] : row.userId === all![1]));
+    for (const row of ending) Object.assign(row, { status: "ended", endedAt: minutes(0), endReason: "administrator", endedBy: "Admin User" });
+    return one ? new Response(null, { status: 204 }) : Response.json({ ended: ending.length });
+  }
+  const text = (query.get("search") ?? "").toLowerCase(), from = query.get("from"), before = Number(query.get("before") ?? Infinity);
+  const matching = (adminState === "empty" ? [] : auditEvents).filter(row => (!query.get("group") || auditGroup(row.kind) === query.get("group"))
+    && (!from || row.at >= from) && (!text || [row.actorName, row.targetName, row.detail].some(value => value?.toLowerCase().includes(text))));
+  const page = matching.filter(row => row.id < before);
+  return Response.json({ total: matching.length, more: page.length > 50, events: page.slice(0, 50) });
 }
 
 let branding: Organization = { name: "Shree Rama Packaging", logo: null };
@@ -273,7 +475,7 @@ function Preview() {
     <App session={{
       organization, onOrganizationChange: setOrganization,
       email: administrator ? "admin@srpl.example" : "operator@srpl.example",
-      administrator, busy: false, error: "", signOut: () => undefined, onUnauthorized: () => undefined,
+      administrator, role: viewer, permissions, restricted: new URLSearchParams(window.location.search).has("restricted"), busy: false, error: "", signOut: () => undefined, onUnauthorized: () => undefined,
       fullName: administrator ? "Admin User" : "Asha Patil",
       department: administrator ? { id: "dep-6", name: "Quality Assurance" } : { id: "dep-4", name: "Printing" },
     }} />

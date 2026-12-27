@@ -8,7 +8,7 @@ import { blockingOperation, resetOperations, startOperation } from "../services/
 
 // The PDF viewer (pdf.js) isn't needed here: show which file is on screen instead.
 vi.mock("../components/PdfViewer", () => ({
-  PdfViewer: ({ url }: { url: string }) => <div data-testid="pdf">{url}</div>,
+  PdfViewer: ({ url }: { url: string }) => <div className="pdfv-page" data-testid="pdf">{url}</div>,
 }));
 
 type Pending = { resolve: (response: Response) => void; reject: (error: unknown) => void; signal?: AbortSignal; body: string };
@@ -66,7 +66,7 @@ it("sends one request however fast View is pressed, and locks the screen's exits
   await waitFor(() => expect(renders).toHaveLength(1));
   expect(blockingOperation()?.label).toBe("Generating Inventory label");
   expect(screen.getByRole("button", { name: "Back to reports" })).toBeDisabled();
-  expect(screen.getByRole("status")).toHaveTextContent("Preparing your report");
+  expect(screen.getByRole("status")).toHaveTextContent("Checking parameters");
 
   // Ctrl+Enter in the parameters while it runs doesn't start another one either.
   fireEvent.keyDown(screen.getByLabelText("Barcode"), { key: "Enter", ctrlKey: true });
@@ -76,6 +76,89 @@ it("sends one request however fast View is pressed, and locks the screen's exits
   expect(await screen.findByTestId("pdf")).toHaveTextContent("blob:report-1");
   expect(blockingOperation()).toBeUndefined();
   expect(screen.getByRole("button", { name: "Back to reports" })).toBeEnabled();
+});
+
+/** A streamed run's answer, written to as the test goes (see services/renderStream). */
+function stepStream() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+  const encoder = new TextEncoder();
+  return {
+    response: new Response(body, { headers: { "Content-Type": "application/x-ndjson" } }),
+    send: (message: object) => act(async () => {
+      controller.enqueue(encoder.encode(JSON.stringify(message) + "\n"));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }),
+    file: (bytes: string) => act(async () => {
+      const data = encoder.encode(bytes);
+      controller.enqueue(encoder.encode(JSON.stringify({ type: "file", contentType: "application/pdf", length: data.length, elapsed: 900 }) + "\n"));
+      controller.enqueue(data);
+      controller.close();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }),
+  };
+}
+
+it("ticks each step as the server reports it, with its time and result, then shows the report", async () => {
+  await open();
+  fireEvent.click(viewButton());
+  await waitFor(() => expect(renders).toHaveLength(1));
+  const fetchMock = vi.mocked(fetch);
+  const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/render"))!;
+  expect((call[1]?.headers as Record<string, string>).Accept).toMatch(/^application\/x-ndjson/);
+
+  const stream = stepStream();
+  await settle(0, stream.response);
+  const steps = () => screen.getByRole("list", { name: "Steps" });
+  const step = (name: string | RegExp) => within(steps()).getByText(name).closest("li")!;
+  expect(step("Checking parameters")).toHaveAttribute("aria-current", "step");
+
+  await stream.send({ type: "step", step: "checked", elapsed: 15 });
+  expect(step("Checking parameters")).toHaveClass("done");
+  expect(within(step("Checking parameters")).getByText("1 parameter")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Opening the report");
+
+  await stream.send({ type: "step", step: "opened", elapsed: 1215 });
+  expect(within(step("Opening the report")).getByText("1.2s")).toBeVisible();
+  await stream.send({ type: "step", step: "connected", elapsed: 1500 });
+  await stream.send({ type: "step", step: "formatted", elapsed: 4500, pages: 3 });
+  expect(within(step(/Reading data/)).getByText("3 pages")).toBeVisible();
+  expect(within(step(/Reading data/)).getByText("3.0s")).toBeVisible();
+  expect(step("Sending the PDF")).toHaveAttribute("aria-current", "step");
+
+  await stream.file("%PDF-1.4 three pages");
+  expect(await screen.findByTestId("pdf")).toHaveTextContent("blob:report-1");
+  expect(blockingOperation()).toBeUndefined();
+});
+
+it("says why a streamed run failed partway, as the plain answer would", async () => {
+  await open();
+  fireEvent.click(viewButton());
+  await waitFor(() => expect(renders).toHaveLength(1));
+  const stream = stepStream();
+  await settle(0, stream.response);
+  await stream.send({ type: "step", step: "checked", elapsed: 15 });
+  // The page stops reading (and the download) at the error.
+  await stream.send({ type: "error", status: 504 });
+  expect(await screen.findByRole("alert")).toHaveTextContent("The report took too long. Try again.");
+  expect(blockingOperation()).toBeUndefined();
+});
+
+it("opens the finished report full screen when a page is clicked, and closes it with the round X", async () => {
+  await open();
+  fireEvent.click(viewButton());
+  await waitFor(() => expect(renders).toHaveLength(1));
+  await settle(0, pdf());
+  const results = () => screen.getByRole("region", { name: "Report results" });
+  fireEvent.click(await screen.findByTestId("pdf"));
+  expect(results()).toHaveClass("expanded");
+  // Another click inside the full screen report (a double click's second half) leaves it open.
+  fireEvent.click(screen.getByTestId("pdf"));
+  expect(results()).toHaveClass("expanded");
+  fireEvent.click(screen.getByRole("button", { name: "Close full screen" }));
+  expect(results()).not.toHaveClass("expanded");
+  expect(screen.queryByRole("button", { name: "Close full screen" })).toBeNull();
+  expect(screen.getByRole("button", { name: /Full screen/ })).toBeVisible();
 });
 
 it("keeps the earlier result on screen while a new one generates, and when the new one fails", async () => {

@@ -1,7 +1,8 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { CircleAlert, FolderOpen, ChevronRight } from "lucide-react";
 import { navigate } from "../hooks/useHub";
 import { useHub } from "../services/HubContext";
+import { useConnectionState } from "../services/network";
 import { categoryIcons } from "../data/categoryIcons";
 /** The one heading a page carries. The shell never repeats it; a count, when given, is the live result size. */
 export function PageHeader({
@@ -62,20 +63,56 @@ export function Loading({ text = "Loading workspace…", layout = "rows" }: {
     </div>
   );
 }
-export function ErrorState({
-  text,
-  retry,
-}: {
+/** "Trying again automatically in 8s." The seconds are for the eye only: a screen reader hears it once. */
+function RetryCountdown({ at }: { at: number }) {
+  const offline = useConnectionState() === "offline";
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [at]);
+  if (offline) return <>Waiting for your internet connection to come back…</>;
+  return <><span className="sr-only">This will be tried again automatically.</span>
+    <span aria-hidden="true">Trying again automatically in {Math.max(1, Math.ceil((at - now) / 1000))}s.</span></>;
+}
+/**
+ * A screen that couldn't load: why, when it is tried again by itself (`retryAt`), and a button to do it now.
+ * While an attempt is under way (`retrying`) the message stays, so the screen doesn't jump back and forth.
+ */
+export function ErrorState({ text, retry, retryAt, retrying = false, action }: {
   text: string;
   retry: () => void;
+  retryAt?: number;
+  retrying?: boolean;
+  /** Another way out, beside the retry. */
+  action?: ReactNode;
 }) {
   return (
-    <div className="empty error-state" role="alert">
+    <div className="empty error-state">
       <CircleAlert size={24} aria-hidden="true" />
-      <h3>Something went wrong</h3>
-      <p>{text}</p>
-      <button className="button" onClick={retry}>
-        Try again
+      <div role="alert">
+        <h3>Something went wrong</h3>
+        <p>{text}</p>
+      </div>
+      <div className="error-state-actions">
+        <button className="button" onClick={retry} disabled={retrying}>
+          {retrying && <span className="spinner" aria-hidden="true" />}
+          {retrying ? "Trying again…" : "Try again"}
+        </button>
+        {action}
+      </div>
+      {retryAt !== undefined && !retrying && <p className="error-state-retry"><RetryCountdown at={retryAt} /></p>}
+    </div>
+  );
+}
+/** Above a list that is still shown although refreshing it failed, so what is on screen may be out of date. */
+export function StaleNotice({ what, retry, retrying }: { what: string; retry: () => void; retrying: boolean }) {
+  return (
+    <div className="info-banner" role="status">
+      <span><strong>The {what} couldn't be refreshed.</strong> What you see may be out of date.</span>
+      <button className="text-button" type="button" onClick={retry} disabled={retrying}>
+        {retrying ? "Refreshing…" : "Refresh"}
       </button>
     </div>
   );

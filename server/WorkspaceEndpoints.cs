@@ -68,12 +68,13 @@ internal static class WorkspaceEndpoints
         return Results.Ok(new { favorite });
     }
 
-    internal static async Task RecordAsync(HubIdentityDb db, HttpContext context, string id, Guid interaction, string kind)
+    internal static async Task RecordAsync(HubIdentityDb db, HttpContext context, string id, Guid interaction, string kind,
+        int? milliseconds = null, string? reason = null)
     {
         var user = context.User.FindFirstValue(ClaimTypes.NameIdentifier)!;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO dbo.ReportEvents (UserId, ReportId, InteractionId, Kind, At)
-            SELECT {user}, {id}, {interaction}, {kind}, {DateTimeOffset.UtcNow}
+            INSERT INTO dbo.ReportEvents (UserId, ReportId, InteractionId, Kind, At, Milliseconds, Reason)
+            SELECT {user}, {id}, {interaction}, {kind}, {DateTimeOffset.UtcNow}, {milliseconds}, {reason}
             WHERE NOT EXISTS (SELECT 1 FROM dbo.ReportEvents WITH (UPDLOCK, HOLDLOCK)
                               WHERE UserId = {user} AND ReportId = {id} AND InteractionId = {interaction} AND Kind = {kind})
             """, context.RequestAborted);

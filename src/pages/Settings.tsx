@@ -3,6 +3,7 @@ import {
   Building2, Check, Database, Grid2X2, ImageUp, KeyRound, LayoutList, Palette, Rows2, Rows4, SlidersHorizontal,
   Trash2, UserRound,
 } from "lucide-react";
+import { roleName } from "../services/roles";
 import type { MockUser, Preferences } from "../types";
 import { PageHeader } from "../components/Workspace";
 import { Segmented, SettingRow, SettingsGroup, SettingsSection } from "../components/SettingsKit";
@@ -156,7 +157,7 @@ function AccountSection({ user, session }: { user: MockUser | null; session?: Se
     ["Username", session.userName || session.email],
     ["Email", session.email],
     ["Department", session.department?.name ?? "No department"],
-    ["Role", session.administrator ? "Administrator" : "User"],
+    ["Role", session.administrator ? "Administrator" : roleName(session.role ?? "user")],
   ] : user ? [
     ["Name", user.name], ["Email", user.email], ["Company", user.company], ["Role", user.role],
   ] : [];

@@ -57,7 +57,7 @@ export function Overview({
     true,
   );
 
-  if (result.error) return <ErrorState text={result.error} retry={result.retry} />;
+  if (result.error) return <ErrorState text={result.error} retry={result.retry} retryAt={result.retryAt} retrying={result.loading} />;
   if (!result.data) return <div className="overview"><PageHeader title="Overview" /><OverviewSkeleton /></div>;
   const { dashboard, pinned, library } = result.data;
   // Reports already on the Favorites shelf are not repeated here.

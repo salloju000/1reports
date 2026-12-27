@@ -55,7 +55,35 @@ BEGIN TRY
         -- Report access (scripts/create-department-reports.sql).
         ('dbo.DepartmentReports', 'SELECT'),
         ('dbo.DepartmentReports', 'INSERT'),
-        ('dbo.DepartmentReports', 'DELETE')
+        ('dbo.DepartmentReports', 'DELETE'),
+        -- Sessions and the audit log (scripts/create-admin-sessions.sql).
+        ('dbo.UserSessions', 'SELECT'),
+        ('dbo.UserSessions', 'INSERT'),
+        ('dbo.UserSessions', 'UPDATE'),
+        ('dbo.AuditEvents', 'SELECT'),
+        ('dbo.AuditEvents', 'INSERT'),
+        -- Roles and alerts (scripts/create-admin-security.sql).
+        ('dbo.AspNetUserRoles', 'INSERT'),
+        ('dbo.AspNetUserRoles', 'DELETE'),
+        ('dbo.AdminAlerts', 'SELECT'),
+        ('dbo.AdminAlerts', 'INSERT'),
+        ('dbo.AdminAlerts', 'UPDATE'),
+        -- Saved parameters (scripts/create-saved-parameters.sql).
+        ('dbo.SavedSets', 'SELECT'),
+        ('dbo.SavedSets', 'INSERT'),
+        ('dbo.SavedSets', 'UPDATE'),
+        ('dbo.SavedSets', 'DELETE'),
+        -- Scheduled reports (scripts/create-scheduled-reports.sql).
+        ('dbo.Schedules', 'SELECT'),
+        ('dbo.Schedules', 'INSERT'),
+        ('dbo.Schedules', 'UPDATE'),
+        ('dbo.Schedules', 'DELETE'),
+        ('dbo.ScheduledRuns', 'SELECT'),
+        ('dbo.ScheduledRuns', 'INSERT'),
+        ('dbo.ScheduledRuns', 'UPDATE'),
+        ('dbo.ScheduledRuns', 'DELETE'),
+        ('dbo.ScheduledFiles', 'SELECT'),
+        ('dbo.ScheduledFiles', 'INSERT')
     ) AS required(object_name, permission_name);
 END TRY
 BEGIN CATCH

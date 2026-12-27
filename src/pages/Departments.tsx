@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from "react";
 import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
-import { Empty, ErrorState, PageHeader } from "../components/Workspace";
+import { Empty, ErrorState, PageHeader, StaleNotice } from "../components/Workspace";
 import { DepartmentsSkeleton } from "../components/Skeleton";
 import { Field, Modal } from "../components/Dialog";
 import { useAsync } from "../hooks/useHub";
+import { useRights } from "../services/HubContext";
 import { FormError, people, type Department } from "../services/people";
 
 /**
@@ -11,6 +12,7 @@ import { FormError, people, type Department } from "../services/people";
  * reports the department has, and links to them on the Users and Report access pages.
  */
 export function DepartmentsPage() {
+  const rights = useRights();
   const [revision, setRevision] = useState(0);
   const data = useAsync(() => people.departments(), [revision], true);
   const [editing, setEditing] = useState<Department | "new">();
@@ -19,24 +21,25 @@ export function DepartmentsPage() {
   const refresh = () => setRevision(value => value + 1);
   const saved = (message: string) => { setNotice(message); refresh(); };
 
-  if (data.error && !data.data) return <><PageHeader title="Departments" /><ErrorState text={data.error} retry={data.retry} /></>;
+  if (data.error && !data.data) return <><PageHeader title="Departments" /><ErrorState text={data.error} retry={data.retry} retryAt={data.retryAt} retrying={data.loading} /></>;
   if (!data.data) return <div className="people"><PageHeader title="Departments" /><DepartmentsSkeleton /></div>;
   const departments = data.data;
 
   return (
     <div className="people">
-      <PageHeader title="Departments" count={departments.length} actions={
+      <PageHeader title="Departments" count={departments.length} actions={rights.people &&
         <button className="button primary" onClick={() => setEditing("new")}>
           <Plus size={15} aria-hidden="true" /> Add department
         </button>
       } />
+      {data.error && <StaleNotice what="department list" retry={data.retry} retrying={data.loading} />}
       {notice && <p className="people-notice" role="status"><Check size={15} aria-hidden="true" />{notice}
         <button className="icon-button" aria-label="Dismiss message" onClick={() => setNotice("")}><X size={14} /></button></p>}
 
       {departments.length === 0 ? (
         <div className="catalog-surface">
-          <Empty title="No departments yet" text="Add a department, then assign users and reports to it."
-            action={<button className="button" onClick={() => setEditing("new")}><Plus size={15} aria-hidden="true" /> Add department</button>} />
+          <Empty title="No departments yet" text={rights.people ? "Add a department, then assign users and reports to it." : "Departments appear here once they're added."}
+            action={rights.people && <button className="button" onClick={() => setEditing("new")}><Plus size={15} aria-hidden="true" /> Add department</button>} />
         </div>
       ) : (
         <div className="catalog-surface report-table-wrap">
@@ -55,7 +58,9 @@ export function DepartmentsPage() {
                 <tr key={department.id}>
                   <td>
                     <div className="department-cell">
-                      <button className="person-name" onClick={() => setEditing(department)}>{department.name}</button>
+                      {rights.people
+                        ? <button className="person-name" onClick={() => setEditing(department)}>{department.name}</button>
+                        : <span className="person-name read-only">{department.name}</span>}
                       {department.description && <small>{department.description}</small>}
                     </div>
                   </td>
@@ -64,13 +69,13 @@ export function DepartmentsPage() {
                   <td><a className="count-link" href="#/access"
                     aria-label={`${department.reports ?? 0} reports assigned to ${department.name}`}>{department.reports ?? 0}</a></td>
                   <td>
-                    <div className="row-actions">
+                    {rights.people && <div className="row-actions">
                       <button className="icon-button" aria-label={`Edit ${department.name}`} data-tooltip="Edit"
                         onClick={() => setEditing(department)}><Pencil size={15} /></button>
                       <button className="icon-button" aria-label={`Delete ${department.name}`}
                         data-tooltip={department.users ? "Move its users first" : "Delete"}
                         disabled={department.users > 0} onClick={() => setRemoving(department)}><Trash2 size={15} /></button>
-                    </div>
+                    </div>}
                   </td>
                 </tr>
               ))}

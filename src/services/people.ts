@@ -1,4 +1,5 @@
 import { readJson as read, sendJson as send } from "./api";
+import type { RoleKey } from "./roles";
 export { FormError } from "./api";
 
 export type Department = { id: string; name: string; description: string | null; users: number; reports?: number };
@@ -11,6 +12,18 @@ export type Person = {
   active: boolean;
   administrator: boolean;
   invitationPending: boolean;
+  role: RoleKey;
+  /** Too many wrong passwords just now; it ends by itself after a while. */
+  locked: boolean;
+  /** Kept out until then, and why; null when they are not. */
+  suspendedUntil: string | null;
+  suspendedReason: string | null;
+  /** May sign in and browse, but not run reports. */
+  restricted: boolean;
+  restrictedReason: string | null;
+  createdAt: string | null;
+  /** When they last used 1Reports, as far as that is recorded. */
+  lastUsedAt: string | null;
 };
 export type PersonInput = {
   fullName: string;
@@ -20,7 +33,7 @@ export type PersonInput = {
   access?: "invite" | "password";
   password?: string;
   active?: boolean;
-  role?: "user" | "administrator";
+  role?: RoleKey;
 };
 export type Invitation = { userId: string; token: string };
 
@@ -38,6 +51,12 @@ export const people = {
   update: (id: string, input: PersonInput) => send<Person>(`admin/users/${encodeURIComponent(id)}`, "PUT", input),
   setActive: (id: string, active: boolean) =>
     send<Person>(`admin/users/${encodeURIComponent(id)}/status`, "PUT", { active }),
+  /** Until null ends a suspension early. */
+  suspend: (id: string, until: string | null, reason = "") =>
+    send<Person>(`admin/users/${encodeURIComponent(id)}/suspension`, "PUT", { until, reason }),
+  restrict: (id: string, restricted: boolean, reason = "") =>
+    send<Person>(`admin/users/${encodeURIComponent(id)}/restriction`, "PUT", { restricted, reason }),
+  unlock: (id: string) => send<Person>(`admin/users/${encodeURIComponent(id)}/unlock`, "POST"),
   reissueInvitation: (id: string) => send<Invitation>(`admin/users/${encodeURIComponent(id)}/invitation`, "POST"),
   acceptInvitation: (input: Invitation & { password: string }) => send<void>("auth/invitation", "POST", input),
 };
