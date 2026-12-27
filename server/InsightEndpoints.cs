@@ -104,7 +104,7 @@ internal static class InsightEndpoints
                 startedAt = monitor.StartedAt,
                 version = SystemMonitor.Release.Version, builtAt = SystemMonitor.Release.BuiltAt,
                 database = new { ok = reading?.Database ?? true, milliseconds = reading?.DatabaseMilliseconds },
-                reports = new { ok = catalog.Ready, count = catalog.Entries.Length, scannedAt = catalog.ScannedAt },
+                reports = new { ok = catalog.Ready, count = catalog.Entries.Length, scannedAt = catalog.ScannedAt, starting = catalog.Reading },
                 runs = new { completed = runs.GetValueOrDefault("run-completed"), failed = runs.GetValueOrDefault("run-failed") },
             },
             events = events.Select(SessionEndpoints.Event),

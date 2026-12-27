@@ -52,6 +52,8 @@ public sealed class RoleTests
         ["PUT /api/admin/organization"] = "administer",
         ["PUT /api/admin/organization/logo"] = "administer",
         ["DELETE /api/admin/organization/logo"] = "administer",
+        ["GET /api/admin/diagnostics"] = "administer",
+        ["POST /api/admin/diagnostics/databases/{id}"] = "administer",
         ["GET /api/reports/status"] = "administer",
         ["POST /api/sql/check"] = "administer",
     };

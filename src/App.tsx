@@ -13,6 +13,7 @@ import { ReportAccessPage } from "./pages/ReportAccess";
 import { SessionsPage } from "./pages/Sessions";
 import { AuditLogPage } from "./pages/AuditLog";
 import { DashboardPage } from "./pages/Dashboard";
+import { DiagnosticsPage } from "./pages/Diagnostics";
 import { SecurityPage } from "./pages/Security";
 import { AppShell } from "./layouts/AppShell";
 import { ErrorState, Empty, PageHeader } from "./components/Workspace";
@@ -115,6 +116,7 @@ export function App({
     sessions: "Sessions",
     audit: "Audit log",
     admin: "Dashboard",
+    diagnostics: "Diagnostics",
     security: "Security",
   };
   const rights = rightsOf(session);
@@ -280,7 +282,8 @@ export function App({
       ) : (
         <AppShell
           metadata={shellMetadata}
-          page={route.page}
+          // Diagnostics is reached from the dashboard, which stays marked in the sidebar.
+          page={route.page === "diagnostics" && rights.administer ? "admin" : route.page}
           title={title}
           search={route.params.get("search") ?? ""}
           density={preferences.density}
@@ -390,6 +393,8 @@ export function App({
             />
           ) : route.page === "admin" && rights.view ? (
             <DashboardPage params={route.params} />
+          ) : route.page === "diagnostics" && rights.administer ? (
+            <DiagnosticsPage />
           ) : route.page === "security" && rights.view ? (
             <SecurityPage />
           ) : route.page === "departments" && rights.view ? (

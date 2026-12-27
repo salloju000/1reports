@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.Http.HttpResults;
 internal sealed record CrystalPrompt(string Name, string Label, string Kind, bool Optional,
     bool Multiple, bool Range, string[] Choices, bool Dynamic = false);
 internal sealed record CrystalDataSource(string Source, string Database, string Provider);
+/// <summary>How many of the report files have been read, while the folders are read for the first time.</summary>
+internal sealed record CrystalProgress(int Read, int Total);
 internal sealed record CrystalInspection(CrystalPrompt[] Prompts, CrystalDataSource[] DataSources);
 /// <summary>
 /// One data source read from a report and how it signs in: "integrated" and "stored" come from
@@ -35,6 +37,10 @@ internal interface ICrystalReportCatalog
     bool Ready { get; }
     /// <summary>When the report folders were last read; null until they have been, or when a stand-in has no folders.</summary>
     DateTimeOffset? ScannedAt => null;
+    /// <summary>How far the first reading of the folders has got, which takes seconds a report; null once it is done.</summary>
+    CrystalProgress? Reading => null;
+    /// <summary>What the last reading could not use, as "folder/file: reason", "folder: reason" or a sentence.</summary>
+    string[] Rejected => [];
     IResult OperatorStatus();
     CrystalRoot[] Roots();
     CrystalBinding[] Bind(CrystalDataSource[] sources);
@@ -64,12 +70,15 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
     private sealed record Snapshot(CrystalEntry[] Entries, bool Ready, string[] Rejected, string[] Unconfigured,
         DateTimeOffset? ScannedAt);
     private Snapshot snapshot = new([], false, [], [], null);
+    private CrystalProgress? reading;
     internal const string OutdatedWorker = "The Crystal worker is out of date.";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public CrystalEntry[] Entries => Volatile.Read(ref snapshot).Entries;
     public bool Ready => Volatile.Read(ref snapshot).Ready;
     public DateTimeOffset? ScannedAt => Volatile.Read(ref snapshot).ScannedAt;
+    public CrystalProgress? Reading => Volatile.Read(ref reading);
+    public string[] Rejected => Volatile.Read(ref snapshot).Rejected;
     public IResult OperatorStatus()
     {
         var current = Volatile.Read(ref snapshot);
@@ -109,6 +118,9 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
             var profiles = configuration.GetSection("Crystal:Connections").Get<CrystalConnection[]>() ?? [];
             var hashes = new HashSet<string>();
             var rootsScanned = 0;
+            // Later scans reread only what changed, with the last list in use meanwhile, so only the first is followed.
+            var (read, total) = (0, ScannedAt is null ? CountFiles() : 0);
+            if (total > 0) Volatile.Write(ref reading, new(0, total));
             var worker = configuration["Crystal:WorkerPath"];
             var workerRevision = WorkerRevision(worker);
             if (workerRevision is null) rejected.Add("The worker executable is unavailable.");
@@ -160,6 +172,7 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
                             logger.LogWarning("Crystal inspection failed for {Report} ({Reason}).",
                                 Path.GetFileName(path), FailureReason(error));
                         }
+                        if (total > 0) Volatile.Write(ref reading, new(Math.Min(++read, total), total));
                     }
                     next.AddRange(rootEntries);
                     rootsScanned++;
@@ -178,11 +191,25 @@ internal sealed class CrystalCatalog(IConfiguration configuration, IWebHostEnvir
             Volatile.Write(ref snapshot, new(available,
                 IsScanReady(rootsScanned, workerRevision is not null, available.Length, rejected.Count),
                 rejected.ToArray(), unconfigured.ToArray(), DateTimeOffset.UtcNow));
+            Volatile.Write(ref reading, null);
             foreach (var hash in metadata.Keys.Where(hash => !hashes.Contains(hash)).ToArray())
                 metadata.Remove(hash);
             try { await rescan.WaitAsync(TimeSpan.FromMinutes(1), stoppingToken); }
             catch (OperationCanceledException) { return; }
         } while (!stoppingToken.IsCancellationRequested);
+    }
+
+    /// <summary>How many files the scan will look at. A folder that can't be listed is reported by the scan itself.</summary>
+    private int CountFiles()
+    {
+        var count = 0;
+        foreach (var root in configuration.GetSection("Crystal:Roots").GetChildren())
+        {
+            try { count += PublishingFiles(Path.GetFullPath(root["Path"]!), root["ApprovedFile"], root["ApprovedSha256"]).Count(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                or InvalidDataException or NotSupportedException) { }
+        }
+        return count;
     }
 
     internal static bool IsScanReady(int rootsScanned, bool workerAvailable, int available, int rejected) =>

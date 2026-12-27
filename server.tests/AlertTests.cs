@@ -151,6 +151,34 @@ public sealed class AlertTests
     }
 
     [Fact]
+    public async Task ReadingManyReportsAfterARestartIsNotAnOutageUnlessItStops()
+    {
+        await using var hub = await SignedInHub.StartAsync();
+        var catalog = new SwitchCatalog();
+        var services = hub.Factory.Services;
+        using var monitor = new SystemMonitor(services.GetRequiredService<IServiceScopeFactory>(), catalog,
+            services.GetRequiredService<HubAlerts>(), hub.Time, NullLogger<SystemMonitor>.Instance);
+        async Task<int> CountAsync() => await hub.WithDbAsync(db =>
+            db.Alerts.Where(row => row.Kind == "reports-unavailable").SumAsync(row => row.Count));
+
+        // 139 reports take about five minutes: longer than an outage may last, but it is getting somewhere.
+        for (var minute = 0; minute < 8; minute++)
+        {
+            catalog.Reading = new(minute * 17, 139);
+            await monitor.CheckAsync(default);
+            hub.Time.Advance(TimeSpan.FromMinutes(1));
+        }
+        Assert.Equal(0, await CountAsync());
+        // One that no longer moves is an outage like any other.
+        for (var minute = 0; minute < 5; minute++)
+        {
+            await monitor.CheckAsync(default);
+            hub.Time.Advance(TimeSpan.FromMinutes(1));
+        }
+        Assert.Equal(1, await CountAsync());
+    }
+
+    [Fact]
     public async Task TheDashboardCountsPeopleAndSignInsInTheViewersDays()
     {
         await using var hub = await SignedInHub.StartAsync();
@@ -238,6 +266,7 @@ public sealed class AlertTests
     {
         public CrystalEntry[] Entries => [];
         public bool Ready { get; set; }
+        public CrystalProgress? Reading { get; set; }
         public Microsoft.AspNetCore.Http.IResult OperatorStatus() => throw new NotSupportedException();
         public CrystalRoot[] Roots() => [];
         public CrystalBinding[] Bind(CrystalDataSource[] sources) => [];

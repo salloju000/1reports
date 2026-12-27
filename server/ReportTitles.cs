@@ -86,6 +86,8 @@ internal sealed class TitledCatalog(ICrystalReportCatalog inner, ReportTitles ti
 
     public bool Ready => inner.Ready;
     public DateTimeOffset? ScannedAt => inner.ScannedAt;
+    public CrystalProgress? Reading => inner.Reading;
+    public string[] Rejected => inner.Rejected;
     public IResult OperatorStatus() => inner.OperatorStatus();
     public CrystalRoot[] Roots() => inner.Roots();
     public CrystalBinding[] Bind(CrystalDataSource[] sources) => inner.Bind(sources);

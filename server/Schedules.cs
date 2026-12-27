@@ -256,6 +256,11 @@ internal sealed class ScheduleRunner(IServiceScopeFactory scopes, ICrystalReport
     internal const int MaxAttempts = 2;
     private readonly SemaphoreSlim wake = new(0, 1), gate = new(1, 1);
     private DateTimeOffset tidied;
+    private long lastChecked;
+
+    /// <summary>When it last looked for reports to make, or finished one, without an error; null when it hasn't yet.</summary>
+    internal DateTimeOffset? LastCheckedAt =>
+        Interlocked.Read(ref lastChecked) is > 0 and var ticks ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
 
     /// <summary>Looks now rather than at the next turn.</summary>
     internal void Wake()
@@ -280,7 +285,8 @@ internal sealed class ScheduleRunner(IServiceScopeFactory scopes, ICrystalReport
         {
             if (!catalog.Ready) return;
             await QueueDueAsync(cancellation);
-            while (await RunNextAsync(cancellation)) { }
+            do Interlocked.Exchange(ref lastChecked, clock.GetUtcNow().UtcTicks);
+            while (await RunNextAsync(cancellation));
             if (clock.GetUtcNow() - tidied >= TimeSpan.FromHours(1)) await TidyAsync(cancellation);
         }
         catch (Exception error) when (!cancellation.IsCancellationRequested)

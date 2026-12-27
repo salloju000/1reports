@@ -54,8 +54,6 @@ export class FormError extends Error {
   }
 }
 
-const timeout = () => AbortSignal.timeout(15000);
-
 /** Reads JSON, retrying when the network or the server is briefly unavailable (see services/network). */
 export async function readJson<T>(route: string): Promise<T> {
   return withRetry(async signal => {
@@ -65,9 +63,9 @@ export async function readJson<T>(route: string): Promise<T> {
   });
 }
 
-/** Sends JSON with the CSRF token; a 400 with field errors, or an explained 400, 403 or 409, becomes a FormError. */
-export async function sendJson<T>(route: string, method: string, body?: unknown): Promise<T> {
-  const signal = timeout();
+/** Sends JSON with the CSRF token, waiting up to `limit` milliseconds; a 400 with field errors, or an explained 400, 403 or 409, becomes a FormError. */
+export async function sendJson<T>(route: string, method: string, body?: unknown, limit = 15_000): Promise<T> {
+  const signal = AbortSignal.timeout(limit);
   const token = await csrfToken(signal);
   const response = await apiRequest(route, {
     method, signal,

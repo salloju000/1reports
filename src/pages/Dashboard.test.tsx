@@ -28,7 +28,7 @@ beforeEach(() => {
     ],
     alerts: 1,
     health: { checkedAt: at(1), startedAt: at(185), version: "1.2.0", builtAt: null, database: { ok: true, milliseconds: 11.6 },
-      reports: { ok: true, count: 13, scannedAt: at(5) }, runs: { completed: 40, failed: 0 } },
+      reports: { ok: true, count: 13, scannedAt: at(5), starting: null }, runs: { completed: 40, failed: 0 } },
     events: [{ id: 1, at: at(3), kind: "user-created", actorId: "a", actorName: "Admin User", targetType: "user", targetId: "b",
       targetName: "Asha Patil", detail: null, ipAddress: "10.0.0.8" }],
   };
@@ -87,6 +87,24 @@ it("says which part of the system is at fault", async () => {
   expect(health).toHaveTextContent("Report runs2 failed3 completed in 24 hours");
   expect(health).toHaveTextContent("Background checksOverdue");
   expect(health).toHaveTextContent("ServerRunningFor 3 hours, version 1.2.0");
+});
+
+it("shows starting up as progress, not as a fault", async () => {
+  overview.health = { ...overview.health, reports: { ok: false, count: 0, scannedAt: null, starting: { read: 85, total: 139 } } };
+  render(<App session={session} />);
+  const health = await screen.findByRole("region", { name: "System health" });
+  expect(health).toHaveTextContent("Starting up");
+  expect(health).toHaveTextContent("ReportsStarting85 of 139 read");
+  expect(health).not.toHaveTextContent("Needs attention");
+});
+
+it("leads administrators, and nobody else, to Diagnostics", async () => {
+  render(<App session={session} />);
+  await screen.findByRole("region", { name: "System health" });
+  expect(screen.queryByRole("link", { name: "Diagnostics" })).not.toBeInTheDocument();
+  cleanup();
+  render(<App session={{ ...session, administrator: true, role: "administrator", permissions: ["view", "people", "administer"] }} />);
+  expect(await screen.findByRole("link", { name: "Diagnostics" })).toHaveAttribute("href", "#/diagnostics");
 });
 
 it("explains a failure instead of showing empty figures", async () => {

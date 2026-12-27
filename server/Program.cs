@@ -84,6 +84,15 @@ builder.Services.AddRateLimiter(options =>
             Window = TimeSpan.FromMinutes(1),
             QueueLimit = 0,
         }));
+    // Each check starts the report engine once.
+    options.AddPolicy("diagnostics", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 20,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+        }));
     options.AddPolicy("health", context => RateLimitPartition.GetFixedWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new FixedWindowRateLimiterOptions
@@ -224,6 +233,7 @@ app.MapWorkspace();
 app.MapPeopleAdministration();
 app.MapSessionAdministration();
 app.MapInsight();
+app.MapDiagnostics();
 app.MapReportAssignments();
 app.MapReportDetails();
 app.MapAccount();

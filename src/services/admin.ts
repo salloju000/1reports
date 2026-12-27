@@ -46,7 +46,8 @@ export type AdminOverview = {
   health: {
     checkedAt: string | null; startedAt: string; version: string | null; builtAt: string | null;
     database: { ok: boolean; milliseconds: number | null };
-    reports: { ok: boolean; count: number; scannedAt: string | null };
+    /** `starting`: how many files have been read, while they are read for the first time after a restart. */
+    reports: { ok: boolean; count: number; scannedAt: string | null; starting: { read: number; total: number } | null };
     runs: { completed: number; failed: number };
   };
   events: AuditEvent[];

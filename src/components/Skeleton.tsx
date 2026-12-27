@@ -154,6 +154,16 @@ export function DashboardSkeleton() {
   );
 }
 
+export function DiagnosticsSkeleton() {
+  return (
+    <LoadingRegion label="Running the checks…">
+      <div className="board">{range(7).map(index => (
+        <div className="check-row" key={index}><Skeleton width={18} height={18} radius={9} /><div><Skeleton width={130} height={12} /><Skeleton width={210} height={10} /></div><Skeleton width={60} height={12} /></div>
+      ))}</div>
+    </LoadingRegion>
+  );
+}
+
 export function SecuritySkeleton() {
   return <LoadingRegion label="Loading security…"><div className="skeleton-surface"><PeopleTableSkeleton rows={4} avatar={false} /></div></LoadingRegion>;
 }

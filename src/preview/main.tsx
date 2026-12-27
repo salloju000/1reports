@@ -7,6 +7,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "../App";
 import type { Organization } from "../services/organization";
+import type { Diagnostics } from "../services/diagnostics";
 import "@fontsource/ibm-plex-sans/400.css";
 import "@fontsource/ibm-plex-sans/500.css";
 import "@fontsource/ibm-plex-sans/600.css";
@@ -277,6 +278,9 @@ const collections = new Map<string, Set<string>>([["dep-3", new Set(["rolls", "s
 const held = (id: string) => collections.get(id) ?? collections.set(id, new Set()).get(id)!;
 function previewPeople(path: string, method: string, raw: BodyInit | null | undefined) {
   const body = typeof raw === "string" ? JSON.parse(raw) : {};
+  if (path === "admin/diagnostics") return later(previewDiagnostics());
+  if (path.startsWith("admin/diagnostics/databases/"))
+    return later({ result: path.endsWith("plant") ? "accepted" : "credentials-rejected" });
   if (path === "admin/report-assignments") return Response.json({
     reports: reports.map(({ id, name, category }) => ({ id, name, category })),
     departments: departments.map(row => ({ id: row.id, name: row.name,
@@ -391,6 +395,34 @@ const alertRows = [
     reviewedAt: minutes(2700) as string | null, reviewedByName: "Admin User" as string | null },
 ];
 /** A made-up but steady history: quiet weekends, a slowly growing number of accounts. */
+/** An answer that takes a moment, to review what is shown meanwhile. */
+const later = (body: object) => new Promise<Response>(resolve => setTimeout(() => resolve(Response.json(body)), 800));
+// ?diagnostics=faults or starting shows the page when something is wrong, or just after a restart.
+let filesRead = 60;
+function previewDiagnostics(): Diagnostics {
+  const mode = new URLSearchParams(window.location.search).get("diagnostics"), GB = 2 ** 30;
+  const wrong = mode === "faults", starting = mode === "starting" && (filesRead += 25) < 139;
+  return {
+    now: minutes(0),
+    database: { state: wrong ? "attention" : "working", milliseconds: 12, missing: wrong ? ["ReportTitles"] : [] },
+    reports: starting ? { state: "starting", count: 0, scannedAt: null, starting: { read: filesRead, total: 139 }, overdue: false, problemCount: 0, problems: [] }
+      : { state: wrong ? "attention" : "working", count: wrong ? 136 : 139, scannedAt: minutes(1), starting: null, overdue: false, problemCount: wrong ? 3 : 0,
+        problems: wrong ? [{ folder: "Inventory labels", file: "SRPL-RollsNew-4x6 (copy).rpt", reason: "in-use" },
+          { folder: "Quality", file: "Pouch Seal Strength old.rpt", reason: "unreadable" }, { folder: "Dispatch", file: null, reason: "folder-missing" }] : [] },
+    engine: { state: starting ? "starting" : wrong ? "failed" : "working", reason: wrong ? "timeout" : null, milliseconds: starting || wrong ? null : 1840 },
+    logins: { state: starting ? "starting" : wrong ? "attention" : "working", databases: starting ? [] : [
+      ...(wrong ? [{ id: "vision", label: "visionTest", status: "needs-login" as const, reports: 4 }] : []),
+      { id: "plant", label: "PlantmanagerTest", status: "saved", reports: 120 }, { id: "stock", label: "StockLedger", status: "saved", reports: 14 },
+      { id: "hr", label: "Attendance", status: "server", reports: 1 }] },
+    runs: { state: wrong ? "attention" : "working", completed: 41, failed: wrong ? 3 : 0, failures: wrong ? [
+      { name: "Estimate_Detail__Inks_Job&EstCode_ByPlant_Summary", reason: "timeout", count: 2, lastAt: minutes(30) },
+      { name: null, reason: "datasource-signin-failed", count: 1, lastAt: minutes(80) }] : [] },
+    schedules: { state: starting ? "starting" : wrong ? "attention" : "working", total: 6, late: wrong ? 1 : 0, stuck: 0, failed: 0, overdue: false,
+      lastCheckedAt: starting ? null : minutes(0), failures: [] },
+    server: { state: wrong ? "attention" : "working", version: "1.2.0", builtAt: minutes(5000), startedAt: minutes(starting ? 2 : 4200), runtime: ".NET 10.0.16",
+      memoryBytes: 210 * 2 ** 20, disks: [{ name: "C:", freeBytes: (wrong ? 3.2 : 48) * GB, totalBytes: 100 * GB, state: wrong ? "attention" : "working" }] },
+  };
+}
 function previewOverview(range: number) {
   const empty = adminState === "empty";
   const series = Array.from({ length: range }, (_, index) => {
@@ -406,7 +438,7 @@ function previewOverview(range: number) {
       : { total: 23, active: 17, inactive: 5, added: 5, signedIn: 4, usingNow: 2, deactivated: 1, invited: 1, suspended: 0, restricted: 0 },
     series, alerts: empty ? 0 : alertRows.filter(row => !row.reviewedAt).length,
     health: { checkedAt: minutes(0.5), startedAt: minutes(4200), version: "1.2.0", builtAt: minutes(5000), database: { ok: true, milliseconds: 11.6 },
-      reports: { ok: true, count: 13, scannedAt: minutes(3) }, runs: empty ? { completed: 0, failed: 0 } : { completed: 41, failed: 2 } },
+      reports: { ok: true, count: 13, scannedAt: minutes(3), starting: null }, runs: empty ? { completed: 0, failed: 0 } : { completed: 41, failed: 2 } },
     events: empty ? [] : auditEvents.slice(0, 6),
   };
 }

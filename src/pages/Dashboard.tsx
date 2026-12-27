@@ -1,22 +1,16 @@
 import type { ReactNode } from "react";
-import { ArrowRight, CircleAlert, CircleCheck } from "lucide-react";
+import { ArrowRight, CircleAlert, CircleCheck, CircleDashed } from "lucide-react";
 import { DayChart } from "../components/DayChart";
 import { ErrorState, PageHeader, StaleNotice } from "../components/Workspace";
 import { DashboardSkeleton } from "../components/Skeleton";
 import { navigate, useAsync } from "../hooks/useHub";
 import { useRefresh } from "../hooks/useRefresh";
 import { admin, ago, fullTime, longDate, type AdminOverview } from "../services/admin";
+import { count, duration } from "../services/diagnostics";
+import { useRights } from "../services/HubContext";
 import { AuditRow } from "./AuditLog";
 
 const periods = [7, 30, 90];
-const count = (amount: number, one: string, many = `${one}s`) => `${amount.toLocaleString("en-IN")} ${amount === 1 ? one : many}`;
-
-/** "12 min", "3 h", "5 days": how long the server has been running. */
-function duration(from: string, to: string) {
-  const minutes = Math.max(0, Math.floor((Date.parse(to) - Date.parse(from)) / 60_000));
-  if (minutes < 60) return count(minutes, "minute");
-  return minutes < 48 * 60 ? count(Math.floor(minutes / 60), "hour") : `${Math.floor(minutes / 1440)} days`;
-}
 
 /**
  * Dashboard: how many people use 1Reports, how that changes, and whether the system is well. It refreshes itself every
@@ -105,13 +99,16 @@ function Figure({ value, label, note, href, urgent = false }: {
 
 function Health({ health, now }: { health: AdminOverview["health"]; now: string }) {
   const { database, reports, runs, checkedAt } = health;
+  const rights = useRights();
+  // Reading every report after a restart takes minutes; that is not a fault.
+  const starting = !reports.ok ? reports.starting : null;
   // The server checks itself every minute, so a check that is long overdue is itself a fault.
   const overdue = !!checkedAt && Date.parse(now) - Date.parse(checkedAt) > 5 * 60_000;
   const rows: [string, boolean, string, ReactNode][] = [
     ["Database", database.ok, database.ok ? "Working" : "Not responding",
       database.ok && database.milliseconds !== null && `Answers in ${Math.max(1, Math.round(database.milliseconds))} ms`],
-    ["Reports", reports.ok, reports.ok ? "Available" : "Unavailable",
-      [reports.ok && count(reports.count, "report"), reports.scannedAt && `checked ${ago(reports.scannedAt, now).toLowerCase()}`]
+    ["Reports", reports.ok || !!starting, reports.ok ? "Available" : starting ? "Starting" : "Unavailable",
+      starting ? `${starting.read} of ${starting.total} read` : [reports.ok && count(reports.count, "report"), reports.scannedAt && `checked ${ago(reports.scannedAt, now).toLowerCase()}`]
         .filter(Boolean).join(", ")],
     ["Report runs", runs.failed === 0, runs.failed ? `${runs.failed} failed` : "None failed",
       `${runs.completed.toLocaleString("en-IN")} completed in 24 hours`],
@@ -123,11 +120,12 @@ function Health({ health, now }: { health: AdminOverview["health"]; now: string 
   return (
     <section className="board" aria-labelledby="health-title">
       <header><h2 id="health-title">System health</h2>
-        <span>{rows.every(([, ok]) => ok) ? "Everything is working" : "Needs attention"}</span></header>
+        <span>{!rows.every(([, ok]) => ok) ? "Needs attention" : starting ? "Starting up" : "Everything is working"}</span>
+        {rights.administer && <a className="text-button" href="#/diagnostics">Diagnostics <ArrowRight size={14} aria-hidden="true" /></a>}</header>
       <ul className="board-rows">
         {rows.map(([name, ok, state, note]) => (
           <li key={name} className={`health-row${ok ? "" : " fault"}`}>
-            {ok ? <CircleCheck size={18} aria-hidden="true" /> : <CircleAlert size={18} aria-hidden="true" />}
+            {ok ? (name === "Reports" && starting ? <CircleDashed className="starting" size={18} aria-hidden="true" /> : <CircleCheck size={18} aria-hidden="true" />) : <CircleAlert size={18} aria-hidden="true" />}
             <strong>{name}</strong><span>{state}</span><small>{note}</small>
           </li>
         ))}

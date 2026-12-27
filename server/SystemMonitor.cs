@@ -10,13 +10,17 @@ internal sealed class SystemMonitor(IServiceScopeFactory scopes, ICrystalReportC
     TimeProvider clock, ILogger<SystemMonitor> logger) : BackgroundService
 {
     internal static readonly TimeSpan Every = TimeSpan.FromMinutes(1);
-    /// <summary>How long the reports may be unavailable before it is worth an alert. Starting up takes about half a minute.</summary>
+    /// <summary>
+    /// How long the reports may be unavailable before it is worth an alert. Reading them all after a restart can take
+    /// longer (seconds a report), so while that is getting somewhere the time doesn't count.
+    /// </summary>
     internal static readonly TimeSpan ReportsGrace = TimeSpan.FromMinutes(3);
 
     internal sealed record Reading(DateTimeOffset At, bool Database, int DatabaseMilliseconds, bool Reports);
 
     private Reading? last;
     private DateTimeOffset? reportsMissingSince;
+    private CrystalProgress? reading;
     private bool alerted;
 
     internal Reading? Last => Volatile.Read(ref last);
@@ -54,6 +58,9 @@ internal sealed class SystemMonitor(IServiceScopeFactory scopes, ICrystalReportC
             var ready = catalog.Ready;
             Volatile.Write(ref last, new Reading(now, database, (int)Math.Max(1, watch.ElapsedMilliseconds), ready));
 
+            var progress = catalog.Reading;
+            if (progress is not null && progress != reading) reportsMissingSince = now;
+            reading = progress;
             reportsMissingSince = ready ? null : reportsMissingSince ?? now;
             if (ready) alerted = false;
             else if (!alerted && now - reportsMissingSince >= ReportsGrace)

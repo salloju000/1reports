@@ -35,7 +35,7 @@ public sealed class SqlTranslationTests
         foreach (var read in new[]
         {
             "overview?days=30&offset=330", "security", "alerts", "users", "departments", "sessions",
-            "audit?group=people&person=a&search=a&before=9",
+            "audit?group=people&person=a&search=a&before=9", "diagnostics",
         })
         {
             commands.Sent.Clear();
@@ -119,6 +119,8 @@ public sealed class SqlTranslationTests
             }
             return new(InterceptionResult<DbDataReader>.SuppressWithResult(table.CreateDataReader()));
         }
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default) => new(InterceptionResult<int>.SuppressWithResult(0));
     }
 
     private sealed class Administrator(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
